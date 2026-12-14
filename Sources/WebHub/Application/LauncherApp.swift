@@ -134,7 +134,7 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
             let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
             let key = "\(app.name)|\(app.accent)|\(app.effectiveIconMode.rawValue)|\(iconURL?.path ?? "")|\(modified)"
             iconKeys[app.id] = key
-            if iconKeys[app.id] == key, let icon = model.icons[app.id] {
+            if self.iconKeys[app.id] == key, let icon = model.icons[app.id] {
                 icons[app.id] = icon
                 continue
             }

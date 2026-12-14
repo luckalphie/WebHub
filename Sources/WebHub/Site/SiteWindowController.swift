@@ -606,7 +606,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             guard let updated = title, !updated.isEmpty else { return }
             guard tab.title != updated else { return }
             tab.title = updated
-            if self.activeTab === tab { self.window.title = updated }
+            if self.activeTab === tab { self.updateWindowTitle(for: tab) }
             self.rebuildTabBar()
             self.persistSession()
         }
@@ -807,7 +807,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         rebuildTabBar()
         updateAddress(force: true)
         updateToolbarState()
-        window.title = tab.title
+        updateWindowTitle(for: tab)
         persistSession()
     }
 
@@ -1053,6 +1053,10 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         guard let tab = activeTab else { return }
         let address = tab.webView?.url?.absoluteString ?? tab.url.absoluteString
         addressField.stringValue = address == "about:blank" ? "" : address
+    }
+
+    private func updateWindowTitle(for tab: TabItem) {
+        window.title = "\(appName) - \(tab.title)"
     }
 
     private func updateToolbarState() {
@@ -1449,7 +1453,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             tab.title = webView.title?.isEmpty == false ? webView.title! : host
         }
         if tabs.indices.contains(activeIndex), tabs[activeIndex].webView === webView {
-            window.title = tab.title
+            updateWindowTitle(for: tab)
         }
         webView.evaluateJavaScript("window.__webhubRefreshFavicon?.()", completionHandler: nil)
         rebuildTabBar()

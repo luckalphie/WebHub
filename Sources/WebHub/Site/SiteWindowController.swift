@@ -45,9 +45,95 @@ private final class TabToolTipOwner: NSObject, NSViewToolTipOwner {
 }
 
 // 全尺寸内容覆盖标题栏时，空白区域由自定义视图接收鼠标事件。
+private let tabPasteboardType = NSPasteboard.PasteboardType("cn.webhub.tab")
+
+private final class DraggableTabView: AppearanceBackgroundView, NSDraggingSource {
+    let tabID: UUID
+    var onDrop: ((UUID, Int) -> Void)?
+    var pendingIndex: Int?
+
+    init(tabID: UUID, backgroundColor: NSColor) {
+        self.tabID = tabID
+        super.init(backgroundColor: backgroundColor)
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    func enableDragging(on view: NSView) {
+        let pan = NSPanGestureRecognizer(target: self, action: #selector(beginTabDrag(_:)))
+        pan.delaysPrimaryMouseButtonEvents = true
+        view.addGestureRecognizer(pan)
+    }
+
+    @objc private func beginTabDrag(_ gesture: NSPanGestureRecognizer) {
+        guard gesture.state == .began, let event = NSApp.currentEvent, event.type == .leftMouseDragged,
+              let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return }
+        cacheDisplay(in: bounds, to: rep)
+        let image = NSImage(size: bounds.size)
+        image.addRepresentation(rep)
+        let item = NSPasteboardItem()
+        item.setString(tabID.uuidString, forType: tabPasteboardType)
+        let draggingItem = NSDraggingItem(pasteboardWriter: item)
+        draggingItem.setDraggingFrame(bounds, contents: image)
+        beginDraggingSession(with: [draggingItem], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .withinApplication ? .move : []
+    }
+
+    func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) { alphaValue = 0.4 }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        alphaValue = 1
+        if operation.contains(.move), let index = pendingIndex { onDrop?(tabID, index) }
+        pendingIndex = nil
+    }
+}
+
 private final class TitlebarBackgroundView: AppearanceBackgroundView {
     weak var selectedTab: NSView?
     weak var tabStack: NSStackView?
+    private let insertionMarker = CALayer()
+
+    override init(backgroundColor: NSColor) {
+        super.init(backgroundColor: backgroundColor)
+        registerForDraggedTypes([tabPasteboardType])
+        insertionMarker.backgroundColor = NSColor.controlAccentColor.cgColor
+        insertionMarker.zPosition = 1000
+        insertionMarker.isHidden = true
+        layer?.addSublayer(insertionMarker)
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    private func dropTarget(_ sender: NSDraggingInfo) -> (DraggableTabView, Int, CGFloat)? {
+        guard let source = sender.draggingSource as? DraggableTabView,
+              let stack = tabStack, source.superview === stack else { return nil }
+        let point = stack.convert(sender.draggingLocation, from: nil)
+        let others = stack.arrangedSubviews.compactMap { $0 as? DraggableTabView }.filter { $0 !== source }
+        let index = others.filter { $0.frame.midX < point.x }.count
+        let x = index < others.count ? others[index].frame.minX - stack.spacing / 2 : (others.last?.frame.maxX ?? source.frame.minX) + stack.spacing / 2
+        return (source, index, convert(NSPoint(x: x, y: 0), from: stack).x)
+    }
+
+    private func updateDropMarker(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let (_, _, x) = dropTarget(sender) else { insertionMarker.isHidden = true; return [] }
+        insertionMarker.frame = CGRect(x: x - 1, y: 5, width: 2, height: 30)
+        insertionMarker.isHidden = false
+        return .move
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { updateDropMarker(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { updateDropMarker(sender) }
+    override func draggingExited(_ sender: NSDraggingInfo?) { insertionMarker.isHidden = true }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        insertionMarker.isHidden = true
+        guard let (source, index, _) = dropTarget(sender) else { return false }
+        source.pendingIndex = index
+        return true
+    }
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) { insertionMarker.isHidden = true }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
@@ -775,8 +861,9 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         }
 
         for (i, tab) in tabs.enumerated() {
-            let holder = AppearanceBackgroundView(backgroundColor: i == activeIndex
+            let holder = DraggableTabView(tabID: tab.id, backgroundColor: i == activeIndex
                 ? SiteChromeColors.selectedTab : .clear)
+            holder.onDrop = { [weak self] id, index in self?.reorderTab(id, to: index) }
             holder.layer?.cornerRadius = 7
             holder.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
             holder.translatesAutoresizingMaskIntoConstraints = false
@@ -789,6 +876,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             selectionButton.isBordered = false
             selectionButton.translatesAutoresizingMaskIntoConstraints = false
             holder.addSubview(selectionButton)
+            holder.enableDragging(on: selectionButton)
 
             let faviconButton = NSButton(title: "", target: self, action: #selector(tabClicked(_:)))
             faviconButton.tag = i
@@ -800,6 +888,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             faviconButton.imageScaling = .scaleProportionallyDown
             faviconButton.translatesAutoresizingMaskIntoConstraints = false
             holder.addSubview(faviconButton)
+            holder.enableDragging(on: faviconButton)
 
             let titleBtn = NSButton(title: tab.title, target: self, action: #selector(tabClicked(_:)))
             titleBtn.tag = i
@@ -813,6 +902,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             titleBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             titleBtn.translatesAutoresizingMaskIntoConstraints = false
             holder.addSubview(titleBtn)
+            holder.enableDragging(on: titleBtn)
 
             let closeBtn = NSButton(title: "", target: self, action: #selector(closeTabClicked(_:)))
             closeBtn.tag = i
@@ -859,6 +949,16 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         }
         tabBar.needsDisplay = true
         updateTabStackWidth()
+    }
+
+    private func reorderTab(_ id: UUID, to index: Int) {
+        guard let from = tabs.firstIndex(where: { $0.id == id }), index >= 0, index < tabs.count, from != index else { return }
+        let selected = activeTab
+        let tab = tabs.remove(at: from)
+        tabs.insert(tab, at: index)
+        if let selected, let selectedIndex = tabs.firstIndex(where: { $0 === selected }) { activeIndex = selectedIndex }
+        rebuildTabBar()
+        persistSession()
     }
 
     private func updateTabStackWidth() {

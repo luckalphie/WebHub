@@ -18,11 +18,16 @@ struct EditorRequest: Identifiable {
     let app: WebApp?
 }
 
+private final class AppDragSession: ObservableObject {
+    @Published var appID: String?
+    var isCompletingDrop = false
+}
+
 struct LauncherView: View {
     @ObservedObject var model: LauncherModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredID: String?
-    @State private var draggedID: String?
+    @StateObject private var dragSession = AppDragSession()
     @State private var dropTargetID: String?
 
     private var iconSize: CGFloat { model.iconSize }
@@ -42,16 +47,18 @@ struct LauncherView: View {
                 LazyVGrid(columns: columns, spacing: 24) {
                     ForEach(model.apps) { app in
                         tile(app)
+                            .grayscale(dragSession.appID == app.id ? 1 : 0)
+                            .opacity(dragSession.appID == app.id ? 0.28 : 1)
                             .overlay(alignment: insertionAfter(app.id) ? .trailing : .leading) {
-                                if dropTargetID == app.id && draggedID != app.id {
+                                if dropTargetID == app.id && dragSession.appID != app.id {
                                     RoundedRectangle(cornerRadius: 1).fill(Color.accentColor).frame(width: 3).padding(.vertical, 8).offset(x: insertionAfter(app.id) ? 8 : -8)
                                 }
                             }
                             .onDrag {
-                                draggedID = app.id
+                                dragSession.appID = app.id
                                 return NSItemProvider(object: app.id as NSString)
                             } preview: { tile(app).frame(width: tileWidth) }
-                            .onDrop(of: [.plainText], delegate: AppTileDropDelegate(targetID: app.id, draggedID: $draggedID, dropTargetID: $dropTargetID, action: model.action))
+                            .onDrop(of: [.plainText], delegate: AppTileDropDelegate(targetID: app.id, dragSession: dragSession, dropTargetID: $dropTargetID, action: model.action))
                     }
                     Button(action: { model.edit(nil) }) {
                         VStack(spacing: 8) {
@@ -79,7 +86,9 @@ struct LauncherView: View {
     }
 
     private func insertionAfter(_ targetID: String) -> Bool {
-        guard let from = model.apps.firstIndex(where: { $0.id == draggedID }), let target = model.apps.firstIndex(where: { $0.id == targetID }) else { return false }
+        guard let draggedID = dragSession.appID,
+              let from = model.apps.firstIndex(where: { $0.id == draggedID }),
+              let target = model.apps.firstIndex(where: { $0.id == targetID }) else { return false }
         return from < target
     }
 
@@ -101,7 +110,7 @@ struct LauncherView: View {
             }.frame(width: tileWidth)
         }
         .buttonStyle(.plain)
-        .offset(y: hoveredID == app.id ? -2 : 0)
+        .offset(y: hoveredID == app.id && dragSession.appID != app.id ? -2 : 0)
         .animation(.easeOut(duration: 0.16), value: hoveredID == app.id)
         .onHover { hoveredID = $0 ? app.id : (hoveredID == app.id ? nil : hoveredID) }
         .contextMenu {
@@ -171,17 +180,23 @@ private struct AppEditor: View {
 
 private struct AppTileDropDelegate: DropDelegate {
     let targetID: String
-    @Binding var draggedID: String?
+    let dragSession: AppDragSession
     @Binding var dropTargetID: String?
     let action: ([String: Any]) -> Void
 
-    func dropEntered(info: DropInfo) { if draggedID != targetID { dropTargetID = targetID } }
+    func dropEntered(info: DropInfo) { if !dragSession.isCompletingDrop && dragSession.appID != targetID { dropTargetID = targetID } }
     func dropExited(info: DropInfo) { if dropTargetID == targetID { dropTargetID = nil } }
     func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
     func performDrop(info: DropInfo) -> Bool {
-        defer { draggedID = nil; dropTargetID = nil }
-        guard let from = draggedID, from != targetID else { return false }
-        action(["type": "move", "from": from, "to": targetID])
+        guard !dragSession.isCompletingDrop, let from = dragSession.appID, from != targetID else { return false }
+        // 等系统拖拽快照的退场动画结束后再重排 ForEach，避免旧图标和新位置同时显示。
+        dragSession.isCompletingDrop = true
+        dropTargetID = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+            action(["type": "move", "from": from, "to": targetID])
+            dragSession.appID = nil
+            dragSession.isCompletingDrop = false
+        }
         return true
     }
 }

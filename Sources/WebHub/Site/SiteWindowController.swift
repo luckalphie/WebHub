@@ -333,7 +333,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         let visible = screen?.visibleFrame ?? visibleScreenFrame()
         let width = min(max(760, savedFrame?.width ?? 1200), max(1, savedFrame == nil ? visible.width - 80 : visible.width))
         let height = min(max(480, savedFrame?.height ?? 800), max(1, savedFrame == nil ? visible.height - 80 : visible.height))
-        window = NSWindow(
+        window = SiteWindow(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false
@@ -1650,6 +1650,12 @@ extension SiteWindowController: NSWindowDelegate {
 }
 
 /// 地址栏按文字行高居中，避免将边框留白计算为文字高度。
+/// 网页、查找框和地址栏都先处理 Escape；走到窗口仍无人处理时直接消费，
+/// 避免 AppKit 把未响应的取消命令转换成系统警告音。
+private final class SiteWindow: NSWindow {
+    override func cancelOperation(_ sender: Any?) {}
+}
+
 private final class CenteredAddressCell: NSTextFieldCell {
     override func drawingRect(forBounds rect: NSRect) -> NSRect {
         var result = super.drawingRect(forBounds: rect)

@@ -158,21 +158,52 @@ final class AppStore {
     }
 
     func save() {
+        do {
+            try writeApps(apps)
+        } catch {
+            NSLog("WebHub: Failed to save apps: %@", error.localizedDescription)
+        }
+    }
+
+    private func writeApps(_ values: [WebApp]) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(apps) {
-            try? fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
-            try? data.write(to: appsFile, options: .atomic)
-            try? data.write(to: appsBackupFile, options: .atomic)
+        let data = try encoder.encode(values)
+        try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        try data.write(to: appsFile, options: .atomic)
+        do {
+            try data.write(to: appsBackupFile, options: .atomic)
+        } catch {
+            NSLog("WebHub: Failed to back up apps: %@", error.localizedDescription)
         }
     }
 
     /// 将旧版分散文件按站点迁移到 apps/<app-id>/，成功后清理空目录和旧文件。
     private func migrateLegacyStorage() {
+        var allMigrated = true
         for app in apps {
-            _ = iconURL(for: app)
+            if let icon = iconURL(for: app),
+               icon.deletingLastPathComponent().standardizedFileURL == iconsDir.standardizedFileURL {
+                allMigrated = false
+            }
+            let hadLegacyBookmarks = hasLegacyEntry(for: app.id, files: [bookmarksFile, bookmarksBackupFile])
             _ = bookmarks(for: app.id)
+            if hadLegacyBookmarks,
+               ![bookmarksFile(for: app.id, backup: false), bookmarksFile(for: app.id, backup: true)]
+                .allSatisfy({ fm.fileExists(atPath: $0.path) }) {
+                allMigrated = false
+            }
+            let hadLegacySession = hasLegacyEntry(for: app.id, files: [sessionsFile, sessionsBackupFile])
             _ = session(for: app.id)
+            if hadLegacySession,
+               ![sessionFile(for: app.id, backup: false), sessionFile(for: app.id, backup: true)]
+                .allSatisfy({ fm.fileExists(atPath: $0.path) }) {
+                allMigrated = false
+            }
+        }
+        guard allMigrated else {
+            NSLog("WebHub: Legacy data migration incomplete; preserving original files.")
+            return
         }
         let legacyPaths = [
             bookmarksFile, sessionsFile,
@@ -181,11 +212,18 @@ final class AppStore {
             iconsDir,
             bookmarksBackupFile, sessionsBackupFile,
             backupDir.appendingPathComponent("bookmarks", isDirectory: true),
-            backupDir.appendingPathComponent("sessions", isDirectory: true),
-            rootDir.appendingPathComponent("runtime-shims", isDirectory: true)
+            backupDir.appendingPathComponent("sessions", isDirectory: true)
         ]
         for path in legacyPaths {
             if fm.fileExists(atPath: path.path) { try? fm.removeItem(at: path) }
+        }
+    }
+
+    private func hasLegacyEntry(for id: String, files: [URL]) -> Bool {
+        files.contains { file in
+            guard let data = try? Data(contentsOf: file),
+                  let values = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+            return values[id] != nil
         }
     }
 
@@ -197,28 +235,42 @@ final class AppStore {
 
     // MARK: 增删改
 
-    func add(name: String, url: String, iconURL: String? = nil, accent: String? = nil, iconMode: SiteIconMode = .website, isolatedLogin: Bool = false, supportedDomains: String? = nil) -> WebApp {
+    func add(name: String, url: String, iconURL: String? = nil, accent: String? = nil, iconMode: SiteIconMode = .website, isolatedLogin: Bool = false, supportedDomains: String? = nil) -> WebApp? {
         let normalizedIconURL = iconURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         let app = WebApp.make(name: name, url: normalizedURL(url), iconURL: normalizedIconURL.map(normalizedURL), accent: accent, iconMode: iconMode, isolatedLogin: isolatedLogin, supportedDomains: Self.normalizeSupportedDomains(supportedDomains))
-        apps.append(app)
-        save()
-        return app
+        var updated = apps
+        updated.append(app)
+        do {
+            try writeApps(updated)
+            apps = updated
+            return app
+        } catch {
+            NSLog("WebHub: Failed to add app: %@", error.localizedDescription)
+            return nil
+        }
     }
 
     @discardableResult
     func update(id: String, name: String?, url: String?, iconURL: String?, accent: String?, iconMode: SiteIconMode?, isolatedLogin: Bool?, supportedDomains: String?) -> WebApp? {
         guard let idx = apps.firstIndex(where: { $0.id == id }) else { return nil }
-        if let name = name, !name.isEmpty { apps[idx].name = name }
-        if let url = url, !url.isEmpty { apps[idx].url = normalizedURL(url) }
-        if let iconURL = iconURL { apps[idx].iconURL = iconURL.isEmpty ? nil : normalizedURL(iconURL) }
-        if let accent = accent { apps[idx].accent = accent }
-        if let iconMode = iconMode { apps[idx].iconMode = iconMode }
-        if let isolatedLogin = isolatedLogin { apps[idx].isolatedLogin = isolatedLogin }
+        var updated = apps
+        if let name = name, !name.isEmpty { updated[idx].name = name }
+        if let url = url, !url.isEmpty { updated[idx].url = normalizedURL(url) }
+        if let iconURL = iconURL { updated[idx].iconURL = iconURL.isEmpty ? nil : normalizedURL(iconURL) }
+        if let accent = accent { updated[idx].accent = accent }
+        if let iconMode = iconMode { updated[idx].iconMode = iconMode }
+        if let isolatedLogin = isolatedLogin { updated[idx].isolatedLogin = isolatedLogin }
         if let supportedDomains = supportedDomains {
-            apps[idx].supportedDomains = Self.normalizeSupportedDomains(supportedDomains)
+            updated[idx].supportedDomains = Self.normalizeSupportedDomains(supportedDomains)
         }
-        save()
-        return apps[idx]
+        do {
+            try writeApps(updated)
+            apps = updated
+            return updated[idx]
+        } catch {
+            NSLog("WebHub: Failed to update app: %@", error.localizedDescription)
+            return nil
+        }
     }
 
     private static func normalizeSupportedDomains(_ raw: String?) -> [String] {
@@ -235,13 +287,20 @@ final class AppStore {
     func remove(id: String) throws {
         guard let idx = apps.firstIndex(where: { $0.id == id }) else { return }
         let app = apps[idx]
-        try removeBookmarks(for: id)
+        var updated = apps
+        updated.remove(at: idx)
+        // 先确认站点列表落盘，保存失败时保留原配置和全部数据。
+        try writeApps(updated)
+        apps = updated
+        do {
+            try removeBookmarks(for: id)
+        } catch {
+            NSLog("WebHub: Failed to remove legacy bookmarks for %@: %@", id, error.localizedDescription)
+        }
         if app.usesIsolatedLogin {
-            SharedStorage.deletePersistentStore(for: app)
             CredentialStore.shared.deleteAll(appID: app.id)
         }
-        apps.remove(at: idx)
-        save()
+        if app.usesIsolatedLogin { SharedStorage.deletePersistentStore(for: app) }
         try? fm.removeItem(at: appDataDir(for: id))
         try? fm.removeItem(at: backupDir.appendingPathComponent("apps", isDirectory: true).appendingPathComponent(safeStorageName(id), isDirectory: true))
         if let icon = app.iconFile { try? fm.removeItem(at: iconsDir.appendingPathComponent(icon)) }
@@ -250,36 +309,70 @@ final class AppStore {
     }
 
     /// 拖拽排序
-    func move(from: String, to: String) {
+    @discardableResult
+    func move(from: String, to: String) -> Bool {
         guard let fromIdx = apps.firstIndex(where: { $0.id == from }),
               let toIdx = apps.firstIndex(where: { $0.id == to }),
-              fromIdx != toIdx else { return }
-        let item = apps.remove(at: fromIdx)
-        apps.insert(item, at: toIdx)
-        save()
+              fromIdx != toIdx else { return true }
+        var updated = apps
+        let item = updated.remove(at: fromIdx)
+        updated.insert(item, at: toIdx)
+        do {
+            try writeApps(updated)
+            apps = updated
+            return true
+        } catch {
+            NSLog("WebHub: Failed to reorder apps: %@", error.localizedDescription)
+            return false
+        }
     }
 
     func setIcon(id: String, png: Data) -> String? {
         guard let idx = apps.firstIndex(where: { $0.id == id }) else { return nil }
         let filename = "icon.png"
         let target = appDataDir(for: id).appendingPathComponent(filename)
+        let previousData = try? Data(contentsOf: target)
         do {
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try png.write(to: target, options: .atomic)
         } catch { return nil }
-        apps[idx].iconFile = filename
-        save()
-        return filename
+        var updated = apps
+        updated[idx].iconFile = filename
+        do {
+            try writeApps(updated)
+            apps = updated
+            return filename
+        } catch {
+            if let previousData {
+                try? previousData.write(to: target, options: .atomic)
+            } else {
+                try? fm.removeItem(at: target)
+            }
+            NSLog("WebHub: Failed to save app icon metadata: %@", error.localizedDescription)
+            return nil
+        }
     }
 
-    func clearIcon(id: String) {
-        guard let idx = apps.firstIndex(where: { $0.id == id }) else { return }
-        if let icon = apps[idx].iconFile {
+    @discardableResult
+    func clearIcon(id: String) -> Bool {
+        guard let idx = apps.firstIndex(where: { $0.id == id }) else { return false }
+        let previousIcon = apps[idx].iconFile
+        var updated = apps
+        updated[idx].iconFile = nil
+        do {
+            try writeApps(updated)
+            apps = updated
+        } catch {
+            NSLog("WebHub: Failed to clear app icon metadata: %@", error.localizedDescription)
+            return false
+        }
+        if let icon = previousIcon {
             try? fm.removeItem(at: iconsDir.appendingPathComponent(icon))
+            let currentName = icon == "\(id).png" ? "icon.png" : icon
+            try? fm.removeItem(at: appDataDir(for: id).appendingPathComponent(currentName))
         }
         try? fm.removeItem(at: appDataDir(for: id).appendingPathComponent("icon.png"))
-        apps[idx].iconFile = nil
-        save()
+        return true
     }
 
     func iconURL(for app: WebApp) -> URL? {

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import WebKit
 
 // MARK: - 共享存储
@@ -7,6 +8,7 @@ import WebKit
 
 enum SharedStorage {
     private static var appliedProxies: [UUID: NetworkProxyProfile] = [:]
+    private static let pendingDeletionKey = "WebHub.pendingWebsiteStoreDeletions"
 
     static func applyProxy(_ profile: NetworkProxyProfile?, to store: WKWebsiteDataStore) {
         guard let id = store.identifier else { return }
@@ -27,67 +29,132 @@ enum SharedStorage {
         return base.appendingPathComponent("store-id.txt")
     }()
 
+    private static var identifierBackupFile: URL {
+        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("WebKit/cn.webhub.launcher/store-id.txt")
+    }
+
+    private static func persistIdentifier(_ id: UUID) {
+        for file in [identifierFile, identifierBackupFile] {
+            do {
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try id.uuidString.write(to: file, atomically: true, encoding: .utf8)
+            } catch { NSLog("WebHub: Failed to persist store identifier: %@", error.localizedDescription) }
+        }
+    }
+
     /// 固定不变的存储标识，保证每次启动都落到同一个数据目录
     static let identifier: UUID = loadOrCreateIdentifier()
 
     private static func loadOrCreateIdentifier() -> UUID {
         if let text = try? String(contentsOf: identifierFile, encoding: .utf8),
            let uuid = UUID(uuidString: text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            persistIdentifier(uuid)
             return uuid
         }
-        // store-id.txt 不见了（2026-11-04 出现过整个 Application Support/WebHub
-        // 被外部清掉的情况）。这时**不能**直接生成新 UUID —— 那等于悄悄换到一个
-        // 空白数据仓库，用户会看到「所有站点都要求重新登录」。
-        // 先从 WebKit 已有的数据目录反推：取 cookie 数据最多的那个。
-        if let recovered = recoverIdentifierFromDisk() {
-            try? recovered.uuidString.write(to: identifierFile, atomically: true, encoding: .utf8)
+        if let text = try? String(contentsOf: identifierBackupFile, encoding: .utf8),
+           let uuid = UUID(uuidString: text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            persistIdentifier(uuid)
+            return uuid
+        }
+        if let recovered = recoverSharedIdentifier() {
+            persistIdentifier(recovered)
             return recovered
         }
         let uuid = UUID()
-        try? uuid.uuidString.write(to: identifierFile, atomically: true, encoding: .utf8)
+        persistIdentifier(uuid)
         return uuid
     }
 
-    /// 从 `~/Library/WebKit/cn.webhub.launcher/WebsiteDataStore/<uuid>/` 里
-    /// 找回原来的 store 标识，避免登录态「凭空消失」。
-    private static func recoverIdentifierFromDisk() -> UUID? {
+    /// 仅在排除独立站点仓库后只剩唯一候选时恢复，避免误用其他 profile。
+    private static func recoverSharedIdentifier() -> UUID? {
         let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("WebKit/cn.webhub.launcher/WebsiteDataStore", isDirectory: true)
-        guard let dirs = try? FileManager.default.contentsOfDirectory(
+        guard let directories = try? FileManager.default.contentsOfDirectory(
             at: base, includingPropertiesForKeys: nil
         ) else { return nil }
+        let appSupport = identifierFile.deletingLastPathComponent()
+        let apps = [appSupport.appendingPathComponent("apps.json"),
+                    identifierBackupFile.deletingLastPathComponent().appendingPathComponent("apps-backup.json")]
+            .lazy.compactMap { url -> [WebApp]? in
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                return try? JSONDecoder().decode([WebApp].self, from: data)
+            }.first
+        let isolatedIDs = Set((apps ?? []).filter(\.usesIsolatedLogin).compactMap {
+            websiteStoreIdentifier(for: $0.id)
+        })
+        let candidates = directories.compactMap { UUID(uuidString: $0.lastPathComponent) }
+        return recoveredSharedIdentifier(from: candidates, excluding: isolatedIDs)
+    }
 
-        func weight(_ dir: URL) -> Int {
-            let cookies = dir.appendingPathComponent("Cookies/Cookies.binarycookies")
-            let size = (try? FileManager.default.attributesOfItem(atPath: cookies.path))?[.size]
-            return (size as? NSNumber)?.intValue ?? 0
-        }
-
-        let candidates = dirs.compactMap { dir -> (Int, UUID)? in
-            guard let id = UUID(uuidString: dir.lastPathComponent) else { return nil }
-            return (weight(dir), id)
-        }
-        return candidates.max { $0.0 < $1.0 }?.1
+    static func recoveredSharedIdentifier(from candidates: [UUID], excluding isolatedIDs: Set<UUID>) -> UUID? {
+        let shared = Set(candidates).subtracting(isolatedIDs)
+        return shared.count == 1 ? shared.first : nil
     }
 
     /// 预热：确保 store-id 文件存在（供启动器显示/调试用）
     static func warmUp() {
         _ = identifier
+        for value in UserDefaults.standard.stringArray(forKey: pendingDeletionKey) ?? [] {
+            if let id = UUID(uuidString: value) { removePersistentStore(id, attemptsRemaining: 3) }
+        }
     }
 
     /// 根据站点配置获取共享或独立的持久化数据仓库。
     static func dataStore(for app: WebApp) -> WKWebsiteDataStore {
         guard app.usesIsolatedLogin else { return sharedDataStore() }
         if #available(macOS 14.0, *) {
-            let storeID = UUID(uuidString: app.id) ?? UUID()
+            guard let storeID = websiteStoreIdentifier(for: app.id) else { return sharedDataStore() }
             return WKWebsiteDataStore(forIdentifier: storeID)
         }
         return sharedDataStore()
     }
 
-    /// 清除指定站点所在仓库的全部网站数据。
+    /// UUID 站点直接复用 ID；其他导入 ID 用稳定哈希生成 UUID，避免每次访问换仓库。
+    static func websiteStoreIdentifier(for appID: String) -> UUID? {
+        guard !appID.isEmpty else { return nil }
+        if let id = UUID(uuidString: appID) { return id }
+        var bytes = Array(SHA256.hash(data: Data(appID.utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+
+    /// 独立仓库整体清理，共享仓库只清理站点对应的记录。
     static func clear(for app: WebApp, completion: (() -> Void)? = nil) {
-        clear(store: dataStore(for: app), completion: completion)
+        let store = dataStore(for: app)
+        if app.usesIsolatedLogin {
+            clear(store: store, completion: completion)
+            return
+        }
+        guard let host = URL(string: app.url)?.host?.lowercased(), !host.isEmpty else {
+            completion?()
+            return
+        }
+        clearSiteData(for: host, in: store, completion: completion)
+    }
+
+    static func clearSiteData(for host: String, in store: WKWebsiteDataStore, completion: (() -> Void)? = nil) {
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        let root = CredentialStore.registrableDomain(host)
+        store.fetchDataRecords(ofTypes: types) { records in
+            let matches = records.filter { record in
+                let domain = record.displayName.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                return !domain.isEmpty && (
+                    domain == host
+                    || domain == root
+                    || domain.hasSuffix("." + root)
+                )
+            }
+            store.removeData(ofTypes: types, for: matches) {
+                DispatchQueue.main.async { completion?() }
+            }
+        }
     }
 
     /// 清除共享登录态。
@@ -97,20 +164,31 @@ enum SharedStorage {
 
     /// 删除独立 WebApp 的网站数据仓库及其磁盘目录。
     static func deletePersistentStore(for app: WebApp) {
-        guard app.usesIsolatedLogin,
-              let storeID = UUID(uuidString: app.id),
-              let directory = persistentStoreDirectory(for: storeID) else { return }
+        guard app.usesIsolatedLogin, let storeID = websiteStoreIdentifier(for: app.id) else { return }
+        var pending = Set(UserDefaults.standard.stringArray(forKey: pendingDeletionKey) ?? [])
+        pending.insert(storeID.uuidString)
+        UserDefaults.standard.set(Array(pending), forKey: pendingDeletionKey)
+        removePersistentStore(storeID, attemptsRemaining: 3)
+    }
 
-        let store = dataStore(for: app)
-        let types = WKWebsiteDataStore.allWebsiteDataTypes()
-        if #available(macOS 14.0, *) {
-            Task {
-                await store.removeData(ofTypes: types, modifiedSince: .distantPast)
-                removeStoreFiles(at: directory)
-            }
-        } else {
-            store.removeData(ofTypes: types, modifiedSince: .distantPast) {
-                removeStoreFiles(at: directory)
+    private static func removePersistentStore(_ id: UUID, attemptsRemaining: Int) {
+        DispatchQueue.main.async {
+            guard !AppStore.shared.apps.contains(where: { websiteStoreIdentifier(for: $0.id) == id }) else { return }
+            WKWebsiteDataStore.remove(forIdentifier: id) { error in
+                DispatchQueue.main.async {
+                    if let error {
+                        NSLog("WebHub: Failed to remove website data store: %@", error.localizedDescription)
+                        if attemptsRemaining > 1 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                                removePersistentStore(id, attemptsRemaining: attemptsRemaining - 1)
+                            }
+                        }
+                        return
+                    }
+                    var pending = Set(UserDefaults.standard.stringArray(forKey: pendingDeletionKey) ?? [])
+                    pending.remove(id.uuidString)
+                    UserDefaults.standard.set(Array(pending), forKey: pendingDeletionKey)
+                }
             }
         }
     }
@@ -120,21 +198,6 @@ enum SharedStorage {
             return WKWebsiteDataStore(forIdentifier: identifier)
         }
         return .default()
-    }
-
-    private static func persistentStoreDirectory(for identifier: UUID) -> URL? {
-        guard let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else { return nil }
-        let bundleID = Bundle.main.bundleIdentifier ?? "cn.webhub.launcher"
-        return library
-            .appendingPathComponent("WebKit/\(bundleID)/WebsiteDataStore", isDirectory: true)
-            .appendingPathComponent(identifier.uuidString.lowercased(), isDirectory: true)
-    }
-
-    private static func removeStoreFiles(at directory: URL) {
-        // 等 WebKit 完成数据清理并释放当前数据仓库后再删目录，避免残留文件被重新写回。
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
-            try? FileManager.default.removeItem(at: directory)
-        }
     }
 
     private static func clear(store: WKWebsiteDataStore, completion: (() -> Void)?) {
@@ -301,7 +364,7 @@ enum AutofillScript {
           }, true);
         })();
         """
-        return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .world(name: "WebHub Autofill"))
     }
 
     static func jsLiteral(_ s: String) -> String {

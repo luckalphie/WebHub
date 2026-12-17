@@ -34,16 +34,16 @@ final class CredentialStore {
         guard let data = try? JSONEncoder().encode(cred) else { return false }
         let credentialService = serviceName(appID: appID)
 
-        // 先删旧的，保证唯一
-        delete(host: host, appID: appID)
-
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: credentialService,
-            kSecAttrAccount as String: host,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked
+            kSecAttrAccount as String: host
         ]
+        let updated = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if updated == errSecSuccess { return true }
+        guard updated == errSecItemNotFound else { return false }
+        query[kSecValueData as String] = data
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
         let status = SecItemAdd(query as CFDictionary, nil)
         return status == errSecSuccess
     }
@@ -72,6 +72,28 @@ final class CredentialStore {
             kSecAttrAccount as String: host
         ]
         SecItemDelete(query as CFDictionary)
+    }
+
+    /// 删除某个域名及子域名下的全部站点凭据。
+    func deleteDomain(_ domain: String, appID: String? = nil) {
+        let domain = domain.lowercased()
+        guard !domain.isEmpty else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName(appID: appID),
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else { return }
+        for item in items {
+            guard let host = item[kSecAttrAccount as String] as? String else { continue }
+            let normalized = host.lowercased()
+            if normalized == domain || normalized.hasSuffix("." + domain) {
+                delete(host: host, appID: appID)
+            }
+        }
     }
 
     /// 删除指定 WebApp 专属的全部 Keychain 凭据。
@@ -108,8 +130,15 @@ final class CredentialStore {
 
     /// 站点根域（用于跨子域匹配，如 login.example.com → example.com）
     static func registrableDomain(_ host: String) -> String {
-        let parts = host.lowercased().split(separator: ".")
-        guard parts.count >= 2 else { return host.lowercased() }
+        var normalized = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        while normalized.hasSuffix(".") { normalized.removeLast() }
+        let parts = normalized.split(separator: ".")
+        guard !normalized.isEmpty else { return "" }
+        if normalized.contains(":")
+            || (parts.count == 4 && parts.allSatisfy({ UInt8($0) != nil })) {
+            return normalized
+        }
+        guard parts.count >= 2 else { return normalized }
         // 粗略处理二级后缀（com.cn / co.uk 等）
         let twoLevelSuffixes: Set<String> = ["com.cn", "net.cn", "org.cn", "gov.cn",
                                              "co.uk", "org.uk", "co.jp", "com.hk"]

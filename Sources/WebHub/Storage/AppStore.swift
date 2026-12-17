@@ -161,7 +161,7 @@ final class AppStore {
         do {
             try writeApps(apps)
         } catch {
-            NSLog("WebHub: Failed to save apps: %@", error.localizedDescription)
+            StorageIssueReporter.report("Failed to save apps", error: error)
         }
     }
 
@@ -174,7 +174,7 @@ final class AppStore {
         do {
             try data.write(to: appsBackupFile, options: .atomic)
         } catch {
-            NSLog("WebHub: Failed to back up apps: %@", error.localizedDescription)
+            StorageIssueReporter.report("Failed to back up apps", error: error)
         }
     }
 
@@ -186,14 +186,14 @@ final class AppStore {
                icon.deletingLastPathComponent().standardizedFileURL == iconsDir.standardizedFileURL {
                 allMigrated = false
             }
-            let hadLegacyBookmarks = hasLegacyEntry(for: app.id, files: [bookmarksFile, bookmarksBackupFile])
+            let hadLegacyBookmarks = Self.hasLegacyEntry(for: app.id, files: [bookmarksFile, bookmarksBackupFile])
             _ = bookmarks(for: app.id)
             if hadLegacyBookmarks,
                ![bookmarksFile(for: app.id, backup: false), bookmarksFile(for: app.id, backup: true)]
                 .allSatisfy({ fm.fileExists(atPath: $0.path) }) {
                 allMigrated = false
             }
-            let hadLegacySession = hasLegacyEntry(for: app.id, files: [sessionsFile, sessionsBackupFile])
+            let hadLegacySession = Self.hasLegacyEntry(for: app.id, files: [sessionsFile, sessionsBackupFile])
             _ = session(for: app.id)
             if hadLegacySession,
                ![sessionFile(for: app.id, backup: false), sessionFile(for: app.id, backup: true)]
@@ -219,7 +219,7 @@ final class AppStore {
         }
     }
 
-    private func hasLegacyEntry(for id: String, files: [URL]) -> Bool {
+    static func hasLegacyEntry(for id: String, files: [URL]) -> Bool {
         files.contains { file in
             guard let data = try? Data(contentsOf: file),
                   let values = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
@@ -245,7 +245,7 @@ final class AppStore {
             apps = updated
             return app
         } catch {
-            NSLog("WebHub: Failed to add app: %@", error.localizedDescription)
+            StorageIssueReporter.report("Failed to add app", error: error)
             return nil
         }
     }
@@ -268,7 +268,7 @@ final class AppStore {
             apps = updated
             return updated[idx]
         } catch {
-            NSLog("WebHub: Failed to update app: %@", error.localizedDescription)
+            StorageIssueReporter.report("Failed to update app", error: error)
             return nil
         }
     }
@@ -295,7 +295,7 @@ final class AppStore {
         do {
             try removeBookmarks(for: id)
         } catch {
-            NSLog("WebHub: Failed to remove legacy bookmarks for %@: %@", id, error.localizedDescription)
+            StorageIssueReporter.report("Failed to remove bookmarks for \(id)", error: error)
         }
         if app.usesIsolatedLogin {
             CredentialStore.shared.deleteAll(appID: app.id)
@@ -322,7 +322,7 @@ final class AppStore {
             apps = updated
             return true
         } catch {
-            NSLog("WebHub: Failed to reorder apps: %@", error.localizedDescription)
+            StorageIssueReporter.report("Failed to reorder apps", error: error)
             return false
         }
     }
@@ -348,7 +348,7 @@ final class AppStore {
             } else {
                 try? fm.removeItem(at: target)
             }
-            NSLog("WebHub: Failed to save app icon metadata: %@", error.localizedDescription)
+            StorageIssueReporter.report("Failed to save app icon metadata", error: error)
             return nil
         }
     }
@@ -363,7 +363,7 @@ final class AppStore {
             try writeApps(updated)
             apps = updated
         } catch {
-            NSLog("WebHub: Failed to clear app icon metadata: %@", error.localizedDescription)
+            StorageIssueReporter.report("Failed to clear app icon metadata", error: error)
             return false
         }
         if let icon = previousIcon {
@@ -427,7 +427,7 @@ final class AppStore {
             do {
                 try fm.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try JSONEncoder().encode(items).write(to: primary, options: .atomic)
-            } catch { NSLog("WebHub: Failed to restore bookmarks: %@", error.localizedDescription) }
+            } catch { StorageIssueReporter.report("Failed to restore bookmarks", error: error) }
             return items
         }
         // 避免新版文件损坏时恢复过期的旧收藏。
@@ -437,7 +437,7 @@ final class AppStore {
                   let all = try? JSONDecoder().decode([String: [Bookmark]].self, from: data) else { continue }
             guard let items = all[id] else { return [] }
             do { _ = try saveBookmarks(items, for: id) }
-            catch { NSLog("WebHub: Failed to migrate bookmarks: %@", error.localizedDescription) }
+            catch { StorageIssueReporter.report("Failed to migrate bookmarks", error: error) }
             return items
         }
         return []
@@ -456,7 +456,7 @@ final class AppStore {
             try data.write(to: backup, options: .atomic)
             return true
         } catch {
-            NSLog("WebHub: Failed to back up bookmarks: %@", error.localizedDescription)
+            StorageIssueReporter.report("Failed to back up bookmarks", error: error)
             return false
         }
     }
@@ -473,7 +473,7 @@ final class AppStore {
         do {
             let data = try JSONEncoder().encode(SavedWindowFrame(frame))
             try data.write(to: launcherSessionFile, options: .atomic)
-        } catch { NSLog("WebHub: Failed to save launcher window frame: %@", error.localizedDescription) }
+        } catch { StorageIssueReporter.report("Failed to save launcher window frame", error: error) }
     }
 
     func saveSiteWindowFrame(_ frame: NSRect, for id: String) {
@@ -501,7 +501,7 @@ final class AppStore {
             do {
                 try fm.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try JSONEncoder().encode(session).write(to: primary, options: .atomic)
-            } catch { NSLog("WebHub: Failed to restore session: %@", error.localizedDescription) }
+            } catch { StorageIssueReporter.report("Failed to restore session", error: error) }
             return session
         }
         // 有新版文件时不能回退到旧数据，以免恢复过期标签。
@@ -524,7 +524,7 @@ final class AppStore {
                 try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try data.write(to: file, options: .atomic)
             } catch {
-                NSLog("WebHub: Failed to save %@ session: %@", backup ? "backup" : "primary", error.localizedDescription)
+                StorageIssueReporter.report("Failed to save \(backup ? "backup" : "primary") session", error: error)
                 if !backup { return }
             }
         }

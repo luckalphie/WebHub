@@ -20,7 +20,11 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         // 把启动器 pid 写下来：站点进程会盯着它，父进程一没就自己退出
         let pidFile = AppStore.shared.rootDir.appendingPathComponent("launcher.pid")
         let pid = ProcessInfo.processInfo.processIdentifier
-        try? String(pid).write(to: pidFile, atomically: true, encoding: .utf8)
+        do {
+            try String(pid).write(to: pidFile, atomically: true, encoding: .utf8)
+        } catch {
+            StorageIssueReporter.report("Failed to write launcher PID", error: error)
+        }
 
         let wc = LauncherWindowController()
         controller = wc

@@ -58,6 +58,8 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: .webHubDisplayPreferencesChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(saveWindowFrameOnExit),
                                                name: NSApplication.willTerminateNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(showStorageIssue(_:)),
+                                               name: StorageIssueReporter.didReportIssue, object: nil)
     }
 
     /// 点 Dock 图标 / reopen 时把应用中心窗口叫回来。
@@ -116,6 +118,17 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func saveWindowFrameOnExit() { saveWindowFrame() }
+
+    @objc private func showStorageIssue(_ notification: Notification) {
+        guard let message = notification.userInfo?["message"] as? String,
+              let error = notification.userInfo?["error"] as? Error,
+              let window, window.isVisible else { return }
+        let alert = NSAlert()
+        alert.messageText = WebHubLanguage.text("Storage Error")
+        alert.informativeText = "\(message): \(error.localizedDescription)"
+        alert.addButton(withTitle: WebHubLanguage.text("OK"))
+        alert.beginSheetModal(for: window)
+    }
 
     private func scheduleWindowFrameSave() {
         windowFrameSaveWork?.cancel()

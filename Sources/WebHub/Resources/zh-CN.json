@@ -137,5 +137,6 @@
   "No Matches": "未找到",
   "Unable to save app settings.": "无法保存应用设置。",
   "Unable to create the site app.": "无法创建站点应用。",
-  "The embedded Helper is missing.": "内嵌 Helper 缺失。"
+  "The embedded Helper is missing.": "内嵌 Helper 缺失。",
+  "Storage Error": "存储错误"
 }

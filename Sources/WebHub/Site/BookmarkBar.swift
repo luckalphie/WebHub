@@ -169,8 +169,17 @@ extension SiteWindowController {
         guard let id = sender.representedObject as? UUID,
               let tab = tabs.first(where: { $0.id == id }) else { return }
         let url = (tab.webView?.url ?? tab.url).absoluteString
+        let host = URL(string: url)?.host ?? tab.url.host ?? url
+        let rawTitle = (tab.webView?.title ?? tab.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = rawTitle.isEmpty || rawTitle == WebHubLanguage.text("Loading…") ? host : rawTitle
         var items = AppStore.shared.bookmarks(for: appID)
-        guard !items.contains(where: { $0.url == url }) else {
+        if let index = items.firstIndex(where: { $0.url == url }) {
+            let savedTitle = items[index].title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if savedTitle.isEmpty || savedTitle == host || savedTitle == WebHubLanguage.text("Loading…"),
+               title != items[index].title {
+                items[index].title = title
+                saveBookmarks(items)
+            }
             let alert = NSAlert()
             alert.messageText = WebHubLanguage.text("Page Already Bookmarked")
             alert.runModal()
@@ -182,7 +191,7 @@ extension SiteWindowController {
             icon.size = NSSize(width: 16, height: 16)
             bookmarkIcons[url] = icon
         }
-        items.append(Bookmark(id: UUID(), title: tab.title, url: url, iconData: iconData))
+        items.append(Bookmark(id: UUID(), title: title, url: url, iconData: iconData))
         saveBookmarks(items)
     }
 

@@ -13,6 +13,7 @@ final class TabItem {
     var faviconURL: String?
     var faviconRequestID = UUID()
     weak var faviconButton: NSButton?
+    weak var titleButton: NSButton?
     var titleObservation: NSKeyValueObservation?
     var urlObservation: NSKeyValueObservation?
     var unloadWork: DispatchWorkItem?
@@ -51,6 +52,7 @@ private final class DraggableTabView: AppearanceBackgroundView, NSDraggingSource
     let tabID: UUID
     var onDrop: ((UUID, Int) -> Void)?
     var pendingIndex: Int?
+    var equalWidthConstraint: NSLayoutConstraint?
 
     init(tabID: UUID, backgroundColor: NSColor) {
         self.tabID = tabID
@@ -188,9 +190,9 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private static let maxTabWidth: CGFloat = 150
 
     let appID: String
-    private let appName: String
-    private let homeURL: URL
-    private let siteApp: WebApp
+    private var appName: String
+    private var homeURL: URL
+    private var siteApp: WebApp
     private lazy var websiteDataStore: WKWebsiteDataStore = {
         let store = SharedStorage.dataStore(for: siteApp)
         SharedStorage.applyProxy(networkProxy, to: store)
@@ -226,6 +228,8 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private var tabActivationHistory: [TabItem] = []
     private var running = false
     private var changingFullScreen = false
+    private var sessionSaveWork: DispatchWorkItem?
+    private var windowFrameSaveWork: DispatchWorkItem?
     /// 后台标签闲置 5 分钟后卸载，切回时重新加载。
     private let backgroundTabTimeout: TimeInterval = 5 * 60
     /// 本站点窗口专属菜单，等窗口成为 key 时才挂到全局
@@ -256,6 +260,18 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     func refreshNetworkProxy() {
         SharedStorage.applyProxy(networkProxy, to: websiteDataStore)
+    }
+
+    func updateConfiguration(_ app: WebApp) {
+        guard app.id == appID else { return }
+        appName = app.name
+        if let url = URL(string: app.url) { homeURL = url }
+        var liveApp = app
+        // 已加载的 WebView 无法切换数据仓库，登录隔离变更在下次打开窗口时生效。
+        liveApp.isolatedLogin = siteApp.isolatedLogin
+        siteApp = liveApp
+        if let tab = activeTab { updateWindowTitle(for: tab) }
+        buildMenu()
     }
 
     /// 窗口被关掉时通知 manager（manager 据此让对应的 shim 退出、收起 Dock 图标）
@@ -295,7 +311,9 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         if let session = AppStore.shared.session(for: appID), !session.urls.isEmpty {
             for (index, u) in session.urls.enumerated() {
                 let title = session.titles.flatMap { index < $0.count ? $0[index] : nil }
-                addTab(url: URL(string: u) ?? homeURL, activate: false, title: title)
+                let url = URL(string: u) ?? homeURL
+                let savedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                tabs.append(TabItem(title: (savedTitle?.isEmpty == false ? savedTitle : nil) ?? url.host ?? WebHubLanguage.text("Loading…"), url: url))
             }
         }
         if let homeIndex = tabs.firstIndex(where: { isHomeURL($0.url) }) {
@@ -586,7 +604,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true))
         cfg.userContentController.addUserScript(VideoFullscreenGesture.userScript)
-        cfg.userContentController.add(self, name: "autofill")
+        cfg.userContentController.add(self, contentWorld: .world(name: "WebHub Autofill"), name: "autofill")
         cfg.userContentController.add(self, name: "tab")
         tab.mediaMonitor.install(in: cfg.userContentController)
 
@@ -607,7 +625,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             guard tab.title != updated else { return }
             tab.title = updated
             if self.activeTab === tab { self.updateWindowTitle(for: tab) }
-            self.rebuildTabBar()
+            tab.titleButton?.title = updated
             self.persistSession()
         }
         tab.urlObservation = wv.observe(\.url, options: [.new]) { [weak self, weak tab, weak wv] _, _ in
@@ -641,7 +659,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "autofill")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "autofill", contentWorld: .world(name: "WebHub Autofill"))
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "tab")
         tab.mediaMonitor.uninstall(from: webView.configuration.userContentController)
         webView.removeFromSuperview()
@@ -737,6 +755,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
         otherTabs.forEach(unloadTab)
         tabs = [keptTab]
+        tabActivationHistory = [keptTab]
         activeIndex = 0
         selectTab(0)
         persistSession()
@@ -855,12 +874,37 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     }
 
     private func rebuildTabBar() {
-        tabStack.arrangedSubviews.forEach {
-            tabStack.removeArrangedSubview($0)
-            $0.removeFromSuperview()
+        let existing = tabStack.arrangedSubviews.compactMap { $0 as? DraggableTabView }
+        let existingByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.tabID, $0) })
+        let currentIDs = Set(tabs.map(\.id))
+        for holder in existing where !currentIDs.contains(holder.tabID) {
+            holder.equalWidthConstraint?.isActive = false
+            tabStack.removeArrangedSubview(holder)
+            holder.removeFromSuperview()
         }
 
         for (i, tab) in tabs.enumerated() {
+            if let holder = existingByID[tab.id] {
+                if tabStack.arrangedSubviews.firstIndex(of: holder) != i {
+                    tabStack.removeArrangedSubview(holder)
+                    tabStack.insertArrangedSubview(holder, at: i)
+                }
+                let menu = tabContextMenu(for: tab.id)
+                holder.menu = menu
+                for case let button as NSButton in holder.subviews {
+                    button.tag = i
+                    button.menu = menu
+                }
+                let selected = i == activeIndex
+                holder.backgroundColor = selected ? SiteChromeColors.selectedTab : .clear
+                tab.titleButton?.font = NSFont.systemFont(ofSize: 12, weight: selected ? .medium : .regular)
+                tab.titleButton?.contentTintColor = selected ? .labelColor : .secondaryLabelColor
+                if selected { (tabBar as? TitlebarBackgroundView)?.selectedTab = holder }
+                holder.equalWidthConstraint?.isActive = false
+                holder.equalWidthConstraint = holder.widthAnchor.constraint(equalTo: tabStack.widthAnchor, multiplier: 1 / CGFloat(tabs.count), constant: -tabStack.spacing * CGFloat(tabs.count - 1) / CGFloat(tabs.count))
+                holder.equalWidthConstraint?.isActive = true
+                continue
+            }
             let holder = DraggableTabView(tabID: tab.id, backgroundColor: i == activeIndex
                 ? SiteChromeColors.selectedTab : .clear)
             holder.onDrop = { [weak self] id, index in self?.reorderTab(id, to: index) }
@@ -902,6 +946,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             titleBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             titleBtn.translatesAutoresizingMaskIntoConstraints = false
             holder.addSubview(titleBtn)
+            tab.titleButton = titleBtn
             holder.enableDragging(on: titleBtn)
 
             let closeBtn = NSButton(title: "", target: self, action: #selector(closeTabClicked(_:)))
@@ -942,10 +987,11 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
                 closeBtn.widthAnchor.constraint(equalToConstant: 14)
             ])
 
-            tabStack.addArrangedSubview(holder)
+            tabStack.insertArrangedSubview(holder, at: i)
             if i == activeIndex { (tabBar as? TitlebarBackgroundView)?.selectedTab = holder }
             // 每个标签平分可用宽度，避免 NSStackView 将内容绘制到自身边界之外。
-            holder.widthAnchor.constraint(equalTo: tabStack.widthAnchor, multiplier: 1 / CGFloat(tabs.count), constant: -tabStack.spacing * CGFloat(tabs.count - 1) / CGFloat(tabs.count)).isActive = true
+            holder.equalWidthConstraint = holder.widthAnchor.constraint(equalTo: tabStack.widthAnchor, multiplier: 1 / CGFloat(tabs.count), constant: -tabStack.spacing * CGFloat(tabs.count - 1) / CGFloat(tabs.count))
+            holder.equalWidthConstraint?.isActive = true
         }
         tabBar.needsDisplay = true
         updateTabStackWidth()
@@ -1066,6 +1112,15 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     }
 
     func persistSession() {
+        sessionSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.saveSessionImmediately() }
+        sessionSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    private func saveSessionImmediately() {
+        sessionSaveWork?.cancel()
+        sessionSaveWork = nil
         let urls = tabs.map { $0.webView?.url?.absoluteString ?? $0.url.absoluteString }
         guard !urls.isEmpty else { return }
         let frame = AppStore.shared.session(for: appID)?.windowFrame
@@ -1138,14 +1193,23 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     @objc private func appWillTerminate() {
         persistWindowFrame()
-        persistSession()
+        saveSessionImmediately()
     }
 
     private func persistWindowFrame() {
+        windowFrameSaveWork?.cancel()
+        windowFrameSaveWork = nil
         guard let window = window, !changingFullScreen, !window.styleMask.contains(.fullScreen) else { return }
         let frame = window.frame
         guard frame.width > 0, frame.height > 0 else { return }
         AppStore.shared.saveSiteWindowFrame(frame, for: appID)
+    }
+
+    private func scheduleWindowFrameSave() {
+        windowFrameSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.persistWindowFrame() }
+        windowFrameSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
     // MARK: 菜单
@@ -1436,7 +1500,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             tab.favicon = nil
             tab.faviconURL = nil
             tab.faviconRequestID = UUID()
-            rebuildTabBar()
+            updateFaviconButton(for: tab)
         }
         updateToolbarState()
         updateAddress()
@@ -1456,7 +1520,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             updateWindowTitle(for: tab)
         }
         webView.evaluateJavaScript("window.__webhubRefreshFavicon?.()", completionHandler: nil)
-        rebuildTabBar()
+        tab.titleButton?.title = tab.title
         persistSession()
     }
 
@@ -1572,11 +1636,15 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             return
         }
         guard message.name == "autofill",
+              message.frameInfo.isMainFrame,
+              message.frameInfo.securityOrigin.protocol == "https",
               let body = message.body as? [String: Any],
-              let type = body["type"] as? String else { return }
+              let type = body["type"] as? String,
+              let senderWebView = message.webView,
+              tabs.contains(where: { $0.webView === senderWebView }) else { return }
 
-        let host = (body["host"] as? String) ?? activeTab?.webView?.url?.host ?? ""
-        let senderWebView = message.webView
+        let host = message.frameInfo.securityOrigin.host.lowercased()
+        guard !host.isEmpty, senderWebView.url?.host?.lowercased() == host else { return }
         let store = CredentialStore.shared
 
         switch type {
@@ -1585,17 +1653,25 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             guard let found = store.find(forHost: host, appID: siteApp.usesIsolatedLogin ? appID : nil) else { return }
             let user = AutofillScript.jsLiteral(found.credential.username)
             let pass = AutofillScript.jsLiteral(found.credential.password)
-            senderWebView?.evaluateJavaScript(
-                "window.__webhubFill(\(user), \(pass))", completionHandler: nil)
+            senderWebView.evaluateJavaScript(
+                "window.__webhubFill(\(user), \(pass))", in: message.frameInfo,
+                in: .world(name: "WebHub Autofill"), completionHandler: nil)
 
         case "saveCredential":
             guard let username = body["username"] as? String,
                   let password = body["password"] as? String,
                   !username.isEmpty, !password.isEmpty else { return }
-            // 用根域保存，这样同域下所有子系统都能填
-            let key = CredentialStore.registrableDomain(host)
-            store.save(host: key, username: username, password: password, appID: siteApp.usesIsolatedLogin ? appID : nil)
-            NSLog("WebHub: 已保存 \(key) 的登录凭据")
+            let scope = siteApp.usesIsolatedLogin ? appID : nil
+            if let existing = store.load(host: host, appID: scope), existing.username == username, existing.password == password { return }
+            let alert = NSAlert()
+            alert.messageText = WebHubLanguage.text("Save password?")
+            alert.informativeText = host
+            alert.addButton(withTitle: WebHubLanguage.text("Save"))
+            alert.addButton(withTitle: WebHubLanguage.text("Cancel"))
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            if !store.save(host: host, username: username, password: password, appID: scope) {
+                NSLog("WebHub: Failed to save credential for %@", host)
+            }
 
         default:
             break
@@ -1605,8 +1681,9 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
 extension SiteWindowController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
+        windowFrameSaveWork?.cancel()
         persistWindowFrame()
-        persistSession()
+        saveSessionImmediately()
         NotificationCenter.default.removeObserver(self)
         for tab in tabs { unloadTab(tab) }
         tabs.removeAll()
@@ -1624,12 +1701,12 @@ extension SiteWindowController: NSWindowDelegate {
     func windowDidResize(_ notification: Notification) {
         updateTabStackWidth()
         guard !changingFullScreen, !window.styleMask.contains(.fullScreen) else { return }
-        persistWindowFrame()
+        scheduleWindowFrameSave()
     }
 
     func windowDidMove(_ notification: Notification) {
         guard !changingFullScreen, !window.styleMask.contains(.fullScreen) else { return }
-        persistWindowFrame()
+        scheduleWindowFrameSave()
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {

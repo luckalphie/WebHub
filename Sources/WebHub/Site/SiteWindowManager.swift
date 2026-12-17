@@ -19,6 +19,7 @@ final class SiteWindowManager {
     static let portName = WebHubIPC.portName
 
     private var controllers: [String: SiteWindowController] = [:]
+    private var pendingReopen: [String: WebApp] = [:]
     /// 站点 id → 该站点 shim 的 pid（窗口全关时用它收掉 Dock 图标）
     private var shims: [String: RunnerProcess] = [:]
     private var localPort: CFMessagePort?
@@ -27,6 +28,9 @@ final class SiteWindowManager {
 
     var hasAnySiteWindow: Bool { !controllers.isEmpty }
     var openSiteIDs: [String] { Array(controllers.keys) }
+    func hasRunningShim(for appID: String) -> Bool {
+        controllers[appID] != nil && shims[appID]?.isStillRunning == true
+    }
     var openSites: [(id: String, name: String, isKey: Bool)] {
         controllers.values.map { (id: $0.siteAppID, name: $0.siteAppName, isKey: $0.hostWindow?.isKeyWindow == true) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedSame ? $0.id < $1.id : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -39,13 +43,28 @@ final class SiteWindowManager {
 
     /// 打开（或激活）某个站点的窗口
     func open(_ app: WebApp, shimPID: pid_t? = nil) {
-        if let pid = shimPID, let shim = RunnerProcess(pid: pid, appID: app.id) { shims[app.id] = shim }
+        let incoming = shimPID.flatMap { RunnerProcess(pid: $0, appID: app.id) }
 
         if let existing = controllers[app.id] {
+            if let incoming {
+                if let owner = shims[app.id], owner.processIdentifier != incoming.processIdentifier,
+                   owner.isStillRunning {
+                    // 同一站点已经有主 Helper；重复实例只负责唤回旧窗口，然后退出。
+                    incoming.requestTermination()
+                } else {
+                    shims[app.id] = incoming
+                }
+            }
             existing.focus()
             return
         }
         guard let url = URL(string: app.url) else { return }
+        if let incoming {
+            if let owner = shims[app.id], owner.processIdentifier != incoming.processIdentifier {
+                owner.requestTermination()
+            }
+            shims[app.id] = incoming
+        }
 
         let wc = SiteWindowController(app: app, url: url)
         wc.onWindowClosed = { [weak self] in
@@ -64,9 +83,22 @@ final class SiteWindowManager {
         for controller in controllers.values { controller.refreshNetworkProxy() }
     }
 
+    func updateConfiguration(_ app: WebApp) {
+        controllers[app.id]?.updateConfiguration(app)
+    }
+
     /// 用户在应用中心/菜单里主动关掉某站点
     func close(_ appID: String) {
         controllers[appID]?.hostWindow?.performClose(nil)
+    }
+
+    func reopen(_ app: WebApp) {
+        guard controllers[app.id] != nil else {
+            RunnerPackager.launch(app: app)
+            return
+        }
+        pendingReopen[app.id] = app
+        close(app.id)
     }
 
     /// 站点窗口关闭 → 收掉它的 shim（Dock 图标随之消失）
@@ -75,6 +107,9 @@ final class SiteWindowManager {
         shims.removeValue(forKey: appID)?.requestTermination()
         NotificationCenter.default.post(name: Self.runningSitesDidChange, object: nil)
         if controllers.isEmpty { onAllSitesClosed?() }
+        if let app = pendingReopen.removeValue(forKey: appID) {
+            DispatchQueue.main.async { RunnerPackager.launch(app: app) }
+        }
     }
 
     /// WebHub 退出时把所有 shim 一起收掉，别在 Dock 里留孤儿图标
@@ -132,7 +167,14 @@ final class SiteWindowManager {
             }
             open(app, shimPID: pid)
         case "activate":
+            if let owner = shims[appID], owner.processIdentifier != pid {
+                RunnerProcess(pid: pid, appID: appID)?.requestTermination()
+                return
+            }
             if controllers[appID] != nil {
+                if let incoming = RunnerProcess(pid: pid, appID: appID), shims[appID] == nil {
+                    shims[appID] = incoming
+                }
                 activate(appID)
             } else if let app = AppStore.shared.apps.first(where: { $0.id == appID }) {
                 open(app, shimPID: pid > 1 ? pid : nil)
@@ -140,7 +182,9 @@ final class SiteWindowManager {
         case "close":
             // shim 自己在退出（Dock 右键「退出」）：把窗口一并关掉，
             // 但不要再去 kill 它 —— 它已经在退出的路上了。
-            guard let wc = controllers[appID] else { return }
+            guard let wc = controllers[appID],
+                  let owner = shims[appID],
+                  owner.processIdentifier == pid else { return }
             shims.removeValue(forKey: appID)
             wc.hostWindow?.performClose(nil)
         default:

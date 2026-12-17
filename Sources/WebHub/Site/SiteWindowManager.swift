@@ -20,6 +20,7 @@ final class SiteWindowManager {
 
     private var controllers: [String: SiteWindowController] = [:]
     private var pendingReopen: [String: WebApp] = [:]
+    private var closingFromShim: Set<String> = []
     /// 站点 id → 该站点 shim 的 pid（窗口全关时用它收掉 Dock 图标）
     private var shims: [String: RunnerProcess] = [:]
     private var localPort: CFMessagePort?
@@ -104,7 +105,8 @@ final class SiteWindowManager {
     /// 站点窗口关闭 → 收掉它的 shim（Dock 图标随之消失）
     private func siteWindowDidClose(_ appID: String) {
         controllers.removeValue(forKey: appID)
-        shims.removeValue(forKey: appID)?.requestTermination()
+        let shim = shims.removeValue(forKey: appID)
+        if !closingFromShim.contains(appID) { shim?.requestTermination() }
         NotificationCenter.default.post(name: Self.runningSitesDidChange, object: nil)
         if controllers.isEmpty { onAllSitesClosed?() }
         if let app = pendingReopen.removeValue(forKey: appID) {
@@ -185,10 +187,13 @@ final class SiteWindowManager {
             guard let wc = controllers[appID],
                   let owner = shims[appID],
                   owner.processIdentifier == pid else { return }
-            shims.removeValue(forKey: appID)
+            closingFromShim.insert(appID)
             wc.hostWindow?.performClose(nil)
+            closingFromShim.remove(appID)
+            if shims[appID]?.processIdentifier == pid { shims.removeValue(forKey: appID) }
         default:
             break
         }
     }
+
 }

@@ -20,19 +20,17 @@ struct EditorRequest: Identifiable {
 
 private final class AppDragSession: ObservableObject {
     @Published var appID: String?
-    var isCompletingDrop = false
     private var endMonitor: Any?
 
     func begin(_ appID: String) {
         self.appID = appID
-        isCompletingDrop = false
         guard endMonitor == nil else { return }
         endMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .keyDown]) { [weak self] event in
             guard let self else { return event }
             if event.type == .keyDown, event.keyCode != 53 { return event }
             DispatchQueue.main.async {
                 self.removeEndMonitor()
-                if !self.isCompletingDrop { self.appID = nil }
+                self.appID = nil
             }
             return event
         }
@@ -40,13 +38,11 @@ private final class AppDragSession: ObservableObject {
 
     func finish() {
         removeEndMonitor()
-        isCompletingDrop = false
         appID = nil
     }
 
     func cancel() {
         removeEndMonitor()
-        isCompletingDrop = false
         appID = nil
     }
 
@@ -228,24 +224,19 @@ private struct AppTileDropDelegate: DropDelegate {
     @Binding var dropTargetID: String?
     let action: ([String: Any]) -> Void
 
-    func dropEntered(info: DropInfo) { if !dragSession.isCompletingDrop && dragSession.appID != targetID { dropTargetID = targetID } }
+    func dropEntered(info: DropInfo) { if dragSession.appID != targetID { dropTargetID = targetID } }
     func dropExited(info: DropInfo) { if dropTargetID == targetID { dropTargetID = nil } }
     func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
     func performDrop(info: DropInfo) -> Bool {
-        guard !dragSession.isCompletingDrop, let from = dragSession.appID else { return false }
+        guard let from = dragSession.appID else { return false }
         if from == targetID {
             dragSession.finish()
             dropTargetID = nil
             return true
         }
-        // 等系统拖拽快照的退场动画结束后再重排 ForEach，避免旧图标和新位置同时显示。
-        dragSession.isCompletingDrop = true
+        action(["type": "move", "from": from, "to": targetID])
+        dragSession.finish()
         dropTargetID = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
-            guard dragSession.isCompletingDrop, dragSession.appID == from else { return }
-            action(["type": "move", "from": from, "to": targetID])
-            dragSession.finish()
-        }
         return true
     }
 }

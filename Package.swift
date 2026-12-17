@@ -22,6 +22,10 @@ let package = Package(
         .executableTarget(
             name: "WebHubRunner",
             dependencies: ["WebHubIPC"]
+        ),
+        .testTarget(
+            name: "WebHubTests",
+            dependencies: ["WebHub", "WebHubIPC"]
         )
     ]
 )

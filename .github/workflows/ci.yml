@@ -30,6 +30,8 @@ jobs:
           done
       - name: Build
         run: sh scripts/build.sh -c release
+      - name: Run regression tests
+        run: swift test
       - name: Package app bundle
         run: sh scripts/build-app.sh
       - name: Verify bundle layout

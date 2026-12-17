@@ -12,7 +12,7 @@ This is an independent project and is not affiliated with Apple, Google, or any 
 
 - **Application center** — a grid of site tiles. Choose a generated name icon or a website icon, either fetched automatically or from a custom image URL. Generated icons crop transparent padding and scale the artwork to fit.
 - **Real Dock icons** — each open site has its own Dock icon. The optional global “Create Standalone Apps” setting also creates launchable apps in `~/Applications/WebHub Apps`; it is off by default.
-- **Independent windows** — each site opens in its own window with tabs, live website favicons, a tab menu for opening the page in the default browser, back / forward / reload / home buttons, and a copyable, read-only address bar. Hovering a tab shows its full title and, for loaded background tabs, the remaining time before unloading.
+- **Independent windows** — each site opens in its own window with tabs, live website favicons, a tab menu for opening the page in the default browser, back / forward / reload / home buttons, and a copyable address bar that also accepts a new URL. Hovering a tab shows its full title and, for loaded background tabs, the remaining time before unloading.
 - **Bookmarks** — save pages from a tab’s context menu in a per-site bookmarks bar; drag to reorder and right-click to manage them. Available page icons are saved with the bookmarks.
 - **Languages** — English and Simplified Chinese, with system or menu selection.
 - **Appearance** — follow the system appearance or choose light or dark mode from the menu.
@@ -36,13 +36,13 @@ WebHub.app  (the only process doing real work)
         ▲
         │ CFMessagePort: open / activate / close
         │
-shared WebHub Helper process ("WebHubHelper.app")
-    — one helper bundle is reused by all sites
+shared WebHub Helper process ("WebHubRunner.app")
+    — embedded in WebHub.app and reused by all non-standalone sites
 ```
 
 The reason is the shared sign-in. `WKWebsiteDataStore` is scoped to the host bundle identifier: two processes with different bundle identifiers get two different data directories, and no configuration changes that. Any multi-process design can only *approximate* sharing by copying cookies around. Running every site in one process makes it exact.
 
-When standalone apps are disabled, WebHub creates one shared `WebHubHelper.app` under `~/Library/Application Support/WebHub/runtime-shims/`. The site ID is passed as a launch argument, the helper asks the host to open that site, and the helper exits when the site window closes. WebHub no longer creates a temporary `.app` for every site.
+When standalone apps are disabled, WebHub launches the shared Helper embedded at `WebHub.app/Contents/Resources/WebHubRunner.app`. The site ID, icon, and name are passed as launch arguments; the helper asks the host to open that site and exits when the site window closes. WebHub does not create a temporary `.app` for each site in this mode.
 
 `Sources/WebHubIPC` holds the message contract and nothing else, so the shim never links the host's AppKit or WebKit code.
 
@@ -59,7 +59,7 @@ Requires macOS 14 or newer and Swift 6 or newer.
 
 `sh scripts/build-app.sh` is the supported way to run WebHub. A plain `swift run` produces a bare executable with no bundle identifier, and WebKit behaves poorly without one — window sizing, cookies, and the shim launch path all assume a real `.app`.
 
-Set `WEBHUB_VERSION=1.3.0` to stamp a different marketing version into the bundle.
+Set `WEBHUB_VERSION=1.5.0` to stamp a different marketing version into the bundle.
 
 To prepare a Sparkle update, build the intended version, then run `sh scripts/prepare-update.sh` on the machine holding the `cn.webhub.updates` Sparkle signing key. Upload the resulting ZIP and `appcast.xml` to the matching GitHub release. The latest release must include both files. Keep the update signing key safe and back it up securely; losing it prevents signing updates for existing installations. Automatic update checks are disabled; users initiate checks from the application menu.
 
@@ -76,7 +76,6 @@ Packaged builds use a local signing identity when available, otherwise ad hoc si
 | `~/Library/Application Support/WebHub/apps.json` | Site list: name, URL, icon source, and accent color |
 | `~/Library/Application Support/WebHub/apps/<site-id>/` | Icons, sessions, bookmarks, and runtime icons for that site |
 | `~/Applications/WebHub Apps/` | Generated per-site `.app` bundles |
-| `~/Library/Application Support/WebHub/runtime-shims/` | Internal Dock shims when standalone apps are disabled |
 | `~/Library/WebKit/cn.webhub.launcher/` | The shared WebKit data store — this is where your sign-in state lives |
 | Keychain item `cn.webhub.credentials` | Saved usernames and passwords, one per registrable domain |
 

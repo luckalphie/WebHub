@@ -4,18 +4,18 @@
 # 产出：
 #   dist/WebHub.app                       ← 唯一交付物（应用中心 + 所有站点窗口都在这个进程里）
 #   dist/WebHub.app/Contents/Resources/
-#       WebHubRunner.app                  ← 站点 shim 模板，首次点图标时被拷进各站点包
+#       WebHubRunner.app                  ← 所有非独立站点复用的内嵌 Helper
 #
 # 用法：
 #   sh scripts/build-app.sh
-#   WEBHUB_VERSION=1.3.0 sh scripts/build-app.sh
+#   WEBHUB_VERSION=1.5.0 sh scripts/build-app.sh
 #   WEBHUB_SIGN_IDENTITY="WebHub Local Signing" sh scripts/build-app.sh
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 APP="$ROOT/dist/WebHub.app"
 BUNDLE_ID="cn.webhub.launcher"
-VERSION="${WEBHUB_VERSION:-1.3.0}"
+VERSION="${WEBHUB_VERSION:-1.5.0}"
 if [ "${WEBHUB_SIGN_IDENTITY+x}" = x ]; then
     SIGN_IDENTITY="$WEBHUB_SIGN_IDENTITY"
 elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"WebHub Local Signing"'; then
@@ -59,8 +59,8 @@ if [ -f "$ROOT/LICENSE" ]; then
     cp "$ROOT/LICENSE" "$CONTENTS/Resources/LICENSE.txt"
 fi
 
-# 内嵌站点 shim。RunnerPackager 运行时只从这里拷二进制，
-# 所以这个嵌套 app 的 Info.plist 只是占位（真正的站点 plist 在运行时生成）。
+# 内嵌共享 Helper。非独立站点直接启动这个 app，并用参数传入站点身份；
+# 只有开启“创建独立 App”时，RunnerPackager 才从这里取二进制组装站点包。
 SHIM_APP="$CONTENTS/Resources/WebHubRunner.app"
 mkdir -p "$SHIM_APP/Contents/MacOS"
 cp "$BIN_DIR/WebHubRunner" "$SHIM_APP/Contents/MacOS/WebHubRunner"

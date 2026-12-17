@@ -67,7 +67,7 @@ The build scripts explicitly set the linked SDK version so standard AppKit contr
 
 ## Install
 
-Packaged builds use a local signing identity when available, otherwise ad hoc signing, and are **not notarized**. macOS may refuse to open a downloaded copy. After attempting to open it, use **System Settings → Privacy & Security → Open Anyway** if you trust the source. There is no need to disable system security.
+Packaged builds require the persistent `WebHub Local Signing` identity; the build stops if it is unavailable. Set `WEBHUB_SIGN_IDENTITY` to use another installed certificate, or `WEBHUB_SIGN_IDENTITY=-` for ad-hoc CI builds. Builds are **not notarized**. macOS may refuse to open a downloaded copy. After attempting to open it, use **System Settings → Privacy & Security → Open Anyway** if you trust the source. There is no need to disable system security.
 
 ## Where data lives
 

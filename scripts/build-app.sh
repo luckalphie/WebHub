@@ -18,10 +18,13 @@ BUNDLE_ID="cn.webhub.launcher"
 VERSION="${WEBHUB_VERSION:-1.5.1}"
 if [ "${WEBHUB_SIGN_IDENTITY+x}" = x ]; then
     SIGN_IDENTITY="$WEBHUB_SIGN_IDENTITY"
-elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"WebHub Local Signing"'; then
-    SIGN_IDENTITY="WebHub Local Signing"
 else
-    SIGN_IDENTITY="-"
+    SIGN_IDENTITY="WebHub Local Signing"
+fi
+if [ "$SIGN_IDENTITY" != "-" ] && ! security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$SIGN_IDENTITY\""; then
+    echo "✗ Code-signing identity \"$SIGN_IDENTITY\" is unavailable." >&2
+    echo "  Install the certificate in the login keychain or set WEBHUB_SIGN_IDENTITY." >&2
+    exit 1
 fi
 
 cd "$ROOT"

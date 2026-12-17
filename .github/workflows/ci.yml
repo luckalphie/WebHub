@@ -34,6 +34,8 @@ jobs:
         run: swift test
       - name: Package app bundle
         run: sh scripts/build-app.sh
+        env:
+          WEBHUB_SIGN_IDENTITY: "-"
       - name: Verify bundle layout
         run: |
           test -x dist/WebHub.app/Contents/MacOS/WebHub

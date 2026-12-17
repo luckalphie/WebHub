@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
 // MARK: - 图标渲染
 //
@@ -21,7 +22,7 @@ enum IconBuilder {
         }
 
         let fullRect = NSRect(x: 0, y: 0, width: size, height: size)
-        NSWorkspace.shared.icon(forFileType: "public.folder")
+        NSWorkspace.shared.icon(for: .folder)
             .draw(in: fullRect, from: .zero, operation: .sourceOver, fraction: 1)
 
         let cell = size * 0.17

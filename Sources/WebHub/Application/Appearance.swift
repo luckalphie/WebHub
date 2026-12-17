@@ -97,7 +97,9 @@ final class AppearanceMenu: NSObject, NSMenuDelegate {
 
 // CALayer 保存的是固定 CGColor，外观变化时需要重新解析系统动态颜色。
 class AppearanceBackgroundView: NSView {
-    private let backgroundColor: NSColor
+    var backgroundColor: NSColor {
+        didSet { updateBackgroundColor() }
+    }
 
     init(backgroundColor: NSColor) {
         self.backgroundColor = backgroundColor

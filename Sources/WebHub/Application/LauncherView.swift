@@ -21,6 +21,45 @@ struct EditorRequest: Identifiable {
 private final class AppDragSession: ObservableObject {
     @Published var appID: String?
     var isCompletingDrop = false
+    private var endMonitor: Any?
+
+    func begin(_ appID: String) {
+        self.appID = appID
+        isCompletingDrop = false
+        guard endMonitor == nil else { return }
+        endMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .keyDown]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .keyDown, event.keyCode != 53 { return event }
+            DispatchQueue.main.async {
+                self.removeEndMonitor()
+                if !self.isCompletingDrop { self.appID = nil }
+            }
+            return event
+        }
+    }
+
+    func finish() {
+        removeEndMonitor()
+        isCompletingDrop = false
+        appID = nil
+    }
+
+    func cancel() {
+        removeEndMonitor()
+        isCompletingDrop = false
+        appID = nil
+    }
+
+    private func removeEndMonitor() {
+        if let endMonitor {
+            NSEvent.removeMonitor(endMonitor)
+            self.endMonitor = nil
+        }
+    }
+
+    deinit {
+        if let endMonitor { NSEvent.removeMonitor(endMonitor) }
+    }
 }
 
 struct LauncherView: View {
@@ -50,12 +89,13 @@ struct LauncherView: View {
                             .grayscale(dragSession.appID == app.id ? 1 : 0)
                             .opacity(dragSession.appID == app.id ? 0.28 : 1)
                             .overlay(alignment: insertionAfter(app.id) ? .trailing : .leading) {
-                                if dropTargetID == app.id && dragSession.appID != app.id {
+                                if dragSession.appID != nil && dropTargetID == app.id && dragSession.appID != app.id {
                                     RoundedRectangle(cornerRadius: 1).fill(Color.accentColor).frame(width: 3).padding(.vertical, 8).offset(x: insertionAfter(app.id) ? 8 : -8)
                                 }
                             }
                             .onDrag {
-                                dragSession.appID = app.id
+                                dropTargetID = nil
+                                dragSession.begin(app.id)
                                 return NSItemProvider(object: app.id as NSString)
                             } preview: { tile(app).frame(width: tileWidth) }
                             .onDrop(of: [.plainText], delegate: AppTileDropDelegate(targetID: app.id, dragSession: dragSession, dropTargetID: $dropTargetID, action: model.action))
@@ -73,6 +113,10 @@ struct LauncherView: View {
             }
         }
         .sheet(item: $model.editor) { request in AppEditor(model: model, app: request.app) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            dragSession.cancel()
+            dropTargetID = nil
+        }
         .padding(24)
         .background {
             ZStack {
@@ -188,14 +232,19 @@ private struct AppTileDropDelegate: DropDelegate {
     func dropExited(info: DropInfo) { if dropTargetID == targetID { dropTargetID = nil } }
     func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
     func performDrop(info: DropInfo) -> Bool {
-        guard !dragSession.isCompletingDrop, let from = dragSession.appID, from != targetID else { return false }
+        guard !dragSession.isCompletingDrop, let from = dragSession.appID else { return false }
+        if from == targetID {
+            dragSession.finish()
+            dropTargetID = nil
+            return true
+        }
         // 等系统拖拽快照的退场动画结束后再重排 ForEach，避免旧图标和新位置同时显示。
         dragSession.isCompletingDrop = true
         dropTargetID = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+            guard dragSession.isCompletingDrop, dragSession.appID == from else { return }
             action(["type": "move", "from": from, "to": targetID])
-            dragSession.appID = nil
-            dragSession.isCompletingDrop = false
+            dragSession.finish()
         }
         return true
     }

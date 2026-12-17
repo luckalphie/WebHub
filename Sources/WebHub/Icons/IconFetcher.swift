@@ -8,8 +8,9 @@ enum IconFetcher {
         let proxy: NetworkProxyProfile?
     }
 
-    // 仅合并正在进行的标签图标请求，不缓存结果，以便后续导航获取更新的图标。
+    // 标签图标短时缓存 5 分钟，并合并同一地址的并发请求。
     private static var tabIconRequests: [IconRequest: [(Data?) -> Void]] = [:]
+    private static var tabIconCache: [IconRequest: (data: Data, expires: Date)] = [:]
 
     private static let systemSession = makeSession(proxy: nil)
 
@@ -39,8 +40,8 @@ enum IconFetcher {
         let session = session(for: proxy)
         loadHTML(url: url, session: session) { html, finalURL in
             let base = finalURL ?? url
-            let candidates = iconCandidates(html: html, base: base)
-            downloadFirst(candidates: candidates, index: 0, session: session) { data in
+            let candidates = Array(iconCandidates(html: html, base: base).prefix(8))
+            downloadFirst(candidates: candidates, index: 0, session: session, deadline: Date().addingTimeInterval(15)) { data in
                 finish(session)
                 DispatchQueue.main.async { completion(data) }
             }
@@ -65,6 +66,11 @@ enum IconFetcher {
     static func fetchTabIcon(from iconURL: String, proxy: NetworkProxyProfile?, completion: @escaping (Data?) -> Void) {
         dispatchPrecondition(condition: .onQueue(.main))
         let key = IconRequest(url: iconURL, proxy: proxy)
+        if let cached = tabIconCache[key], cached.expires > Date() {
+            completion(cached.data)
+            return
+        }
+        tabIconCache.removeValue(forKey: key)
         if tabIconRequests[key] != nil {
             tabIconRequests[key]?.append(completion)
             return
@@ -79,6 +85,10 @@ enum IconFetcher {
         downloadFirst(candidates: [url], index: 0, session: session, targetSize: 64) { data in
             finish(session)
             DispatchQueue.main.async {
+                if let data {
+                    if tabIconCache.count >= 128 { tabIconCache.removeAll() }
+                    tabIconCache[key] = (data, Date().addingTimeInterval(300))
+                }
                 let callbacks = tabIconRequests.removeValue(forKey: key) ?? []
                 callbacks.forEach { $0(data) }
             }
@@ -137,7 +147,11 @@ enum IconFetcher {
         }
 
         // 常见兜底路径
-        let origin = "\(base.scheme ?? "https")://\(base.host ?? "")"
+        var originComponents = URLComponents()
+        originComponents.scheme = base.scheme
+        originComponents.host = base.host
+        originComponents.port = base.port
+        let origin = originComponents.url?.absoluteString ?? ""
         var fallbacks = [
             "\(origin)/apple-touch-icon.png",
             "\(origin)/apple-touch-icon-precomposed.png",
@@ -203,26 +217,27 @@ enum IconFetcher {
         return hosts
     }
 
-    private static func downloadFirst(candidates: [URL], index: Int, session: URLSession, targetSize: CGFloat? = nil, completion: @escaping (Data?) -> Void) {
-        guard index < candidates.count else { completion(nil); return }
+    private static func downloadFirst(candidates: [URL], index: Int, session: URLSession, targetSize: CGFloat? = nil, deadline: Date? = nil, completion: @escaping (Data?) -> Void) {
+        guard index < candidates.count, deadline.map({ $0 > Date() }) ?? true else { completion(nil); return }
         let url = candidates[index]
         var request = URLRequest(url: url)
+        if let deadline { request.timeoutInterval = max(0.1, deadline.timeIntervalSinceNow) }
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
 
         session.dataTask(with: request) { data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard error == nil, let data = data, data.count > 64, status == 200 else {
-                downloadFirst(candidates: candidates, index: index + 1, session: session, targetSize: targetSize, completion: completion)
+                downloadFirst(candidates: candidates, index: index + 1, session: session, targetSize: targetSize, deadline: deadline, completion: completion)
                 return
             }
             // 校验内容类型，跳过 HTML 错误页
             let ctype = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
             if ctype.contains("text/html") {
-                downloadFirst(candidates: candidates, index: index + 1, session: session, targetSize: targetSize, completion: completion)
+                downloadFirst(candidates: candidates, index: index + 1, session: session, targetSize: targetSize, deadline: deadline, completion: completion)
                 return
             }
             guard let png = normalizeToPNG(data, targetSize: targetSize) else {
-                downloadFirst(candidates: candidates, index: index + 1, session: session, targetSize: targetSize, completion: completion)
+                downloadFirst(candidates: candidates, index: index + 1, session: session, targetSize: targetSize, deadline: deadline, completion: completion)
                 return
             }
             completion(png)

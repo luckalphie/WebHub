@@ -7,6 +7,7 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
         NSWindow.allowsAutomaticWindowTabbing = false
         WebHubAppearance.apply(WebHubAppearance.preference)
         SharedStorage.warmUp()
+        RunnerPackager.removeStaleBuildArtifacts()
         if !RunnerPackager.createsStandaloneApps {
             RunnerPackager.removeLegacyRuntimeShims()
         }
@@ -50,9 +51,10 @@ final class LauncherAppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshSiteBundles(_ apps: [WebApp], index: Int = 0) {
         guard RunnerPackager.createsStandaloneApps, index < apps.count else { return }
-        _ = RunnerPackager.ensureApp(for: apps[index], iconPNG: nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.refreshSiteBundles(apps, index: index + 1)
+        RunnerPackager.ensureAppAsync(for: apps[index], iconPNG: nil) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                self?.refreshSiteBundles(apps, index: index + 1)
+            }
         }
     }
 

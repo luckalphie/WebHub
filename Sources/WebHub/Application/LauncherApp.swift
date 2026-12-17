@@ -14,6 +14,7 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
         onPreviewIconSize: { [weak self] size in self?.model.iconSize = size }
     )
     private var changingFullScreen = false
+    private var windowFrameSaveWork: DispatchWorkItem?
     /// 单宿主下菜单是全局的，站点窗口会挂上自己那份；切回应用中心时要还原
     private var launcherMenu: NSMenu?
 
@@ -106,6 +107,8 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
     }
 
     private func saveWindowFrame() {
+        windowFrameSaveWork?.cancel()
+        windowFrameSaveWork = nil
         guard let window = window, !changingFullScreen, !window.styleMask.contains(.fullScreen) else { return }
         let frame = window.frame
         guard frame.width > 0, frame.height > 0 else { return }
@@ -114,8 +117,15 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
 
     @objc private func saveWindowFrameOnExit() { saveWindowFrame() }
 
-    func windowDidMove(_ notification: Notification) { saveWindowFrame() }
-    func windowDidResize(_ notification: Notification) { saveWindowFrame() }
+    private func scheduleWindowFrameSave() {
+        windowFrameSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.saveWindowFrame() }
+        windowFrameSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    func windowDidMove(_ notification: Notification) { scheduleWindowFrameSave() }
+    func windowDidResize(_ notification: Notification) { scheduleWindowFrameSave() }
     func windowWillEnterFullScreen(_ notification: Notification) { changingFullScreen = true }
     func windowDidExitFullScreen(_ notification: Notification) {
         changingFullScreen = false
@@ -132,7 +142,9 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
             let iconURL = AppStore.shared.iconURL(for: app)
             let attributes = iconURL.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path) }
             let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
-            let key = "\(app.name)|\(app.accent)|\(app.effectiveIconMode.rawValue)|\(iconURL?.path ?? "")|\(modified)"
+            let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+            let fileNumber = (attributes?[.systemFileNumber] as? NSNumber)?.int64Value ?? 0
+            let key = "\(app.name)|\(app.accent)|\(app.effectiveIconMode.rawValue)|\(iconURL?.path ?? "")|\(modified)|\(size)|\(fileNumber)"
             iconKeys[app.id] = key
             if self.iconKeys[app.id] == key, let icon = model.icons[app.id] {
                 icons[app.id] = icon
@@ -171,12 +183,15 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
             let mode = (body["iconMode"] as? String).flatMap(SiteIconMode.init(rawValue:)) ?? .website
             let isolatedLogin = body["isolatedLogin"] as? Bool ?? false
             let supportedDomains = body["supportedDomains"] as? String
-            let app = store.add(name: name, url: url, iconURL: iconURL, accent: accent, iconMode: mode, isolatedLogin: isolatedLogin, supportedDomains: supportedDomains)
+            guard let app = store.add(name: name, url: url, iconURL: iconURL, accent: accent, iconMode: mode, isolatedLogin: isolatedLogin, supportedDomains: supportedDomains) else {
+                showMessage(WebHubLanguage.text("Unable to save app settings."))
+                return
+            }
             refresh()
             if mode == .website {
                 fetchIcon(for: app, announce: true)
             } else {
-                _ = RunnerPackager.ensureApp(for: app, iconPNG: nil)
+                RunnerPackager.ensureAppAsync(for: app, iconPNG: nil) { _ in }
             }
 
         case "update":
@@ -189,11 +204,19 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
             let mode = (body["iconMode"] as? String).flatMap(SiteIconMode.init(rawValue:))
             let isolatedLogin = body["isolatedLogin"] as? Bool
             let supportedDomains = body["supportedDomains"] as? String
-            guard var updated = store.update(id: id, name: name, url: url, iconURL: iconURL, accent: accent, iconMode: mode, isolatedLogin: isolatedLogin, supportedDomains: supportedDomains) else { return }
+            guard var updated = store.update(id: id, name: name, url: url, iconURL: iconURL, accent: accent, iconMode: mode, isolatedLogin: isolatedLogin, supportedDomains: supportedDomains) else {
+                showMessage(WebHubLanguage.text("Unable to save app settings."))
+                return
+            }
+            let wasOpen = SiteWindowManager.shared.openSiteIDs.contains(id)
+            let isolationChanged = previous.usesIsolatedLogin != updated.usesIsolatedLogin
+            SiteWindowManager.shared.updateConfiguration(updated)
             let urlChanged = previous.url != updated.url
             let iconURLChanged = previous.iconURL != updated.iconURL
             if urlChanged || iconURLChanged {
-                store.clearIcon(id: id)
+                if !store.clearIcon(id: id) {
+                    showMessage(WebHubLanguage.text("Unable to save app settings."))
+                }
                 guard let current = store.apps.first(where: { $0.id == id }) else { return }
                 updated = current
             }
@@ -202,7 +225,10 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
                 fetchIcon(for: updated, announce: false)
             }
             // 已打包过的 app 需要更新元数据
-            _ = RunnerPackager.ensureApp(for: updated, iconPNG: nil)
+            RunnerPackager.ensureAppAsync(for: updated, iconPNG: nil) { _ in }
+            if isolationChanged, wasOpen {
+                SiteWindowManager.shared.reopen(updated)
+            }
 
         case "delete":
             guard let id = body["id"] as? String,
@@ -235,7 +261,9 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
 
         case "move":
             guard let from = body["from"] as? String, let to = body["to"] as? String else { return }
-            store.move(from: from, to: to)
+            if !store.move(from: from, to: to) {
+                showMessage(WebHubLanguage.text("Unable to save app settings."))
+            }
             refresh()
 
         default:
@@ -252,14 +280,13 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
 
         let alert = NSAlert()
         alert.messageText = WebHubLanguage.format("Clear sign-in data for %@?", app.name)
-        alert.informativeText = WebHubLanguage.format("Cookies, local storage, and saved credentials for %@ will be cleared. You will need to sign in again.", root)
+        alert.informativeText = WebHubLanguage.format("Website data and saved credentials for %@ will be cleared. Related subdomains may also be affected. You will need to sign in again.", root)
         alert.addButton(withTitle: WebHubLanguage.text("Clear"))
         alert.addButton(withTitle: WebHubLanguage.text("Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         let credentialScope = app.usesIsolatedLogin ? app.id : nil
-        CredentialStore.shared.delete(host: root, appID: credentialScope)
-        if root != host { CredentialStore.shared.delete(host: host, appID: credentialScope) }
+        CredentialStore.shared.deleteDomain(root, appID: credentialScope)
 
         // 单宿主：所有窗口共用同一个数据仓库，直接清一次就全都没了，
         // 不需要再往共享池写墓碑通知「其它进程」。
@@ -281,17 +308,13 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
             if let png = png, let _ = AppStore.shared.setIcon(id: app.id, png: png) {
                 // 重新打包以更新 Dock 图标
                 if let updated = AppStore.shared.apps.first(where: { $0.id == app.id }) {
-                    _ = RunnerPackager.ensureApp(for: updated, iconPNG: png)
+                    RunnerPackager.ensureAppAsync(for: updated, iconPNG: png) { _ in }
                 }
                 self.refresh()
             } else {
-                // 兜底：名称图标
-                AppStore.shared.clearIcon(id: current.id)
-                if let updated = AppStore.shared.apps.first(where: { $0.id == app.id }) {
-                    _ = RunnerPackager.ensureApp(for: updated, iconPNG: nil)
-                }
+                // 抓取失败时保留已有图标，避免临时网络故障覆盖。
                 self.refresh()
-                if announce { self.showMessage(WebHubLanguage.text("Could not fetch the website icon; using a name icon.")) }
+                if announce { self.showMessage(WebHubLanguage.text("Could not fetch the website icon.")) }
             }
         }
         if let iconURL = app.iconURL, !iconURL.isEmpty {

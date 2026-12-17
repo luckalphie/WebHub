@@ -86,6 +86,9 @@
   "Delete Bookmark": "删除收藏",
   "Edit Bookmark Name": "编辑收藏名称",
   "Save": "保存",
+  "Save password?": "保存密码？",
+  "Could not fetch the website icon.": "无法获取网页图标。",
+  "Website data and saved credentials for %@ will be cleared. Related subdomains may also be affected. You will need to sign in again.": "将清除 %@ 的网站数据和已保存的凭据。相关子域名也可能受到影响，之后需要重新登录。",
   "Add": "添加",
   "Edit App": "编辑应用",
   "Click to open · Right-click to manage · Drag to reorder": "点图标打开 · 右键管理 · 拖拽排序",
@@ -131,5 +134,8 @@
   "Previous Match": "上一处",
   "Next Match": "下一处",
   "Close Find": "关闭查找",
-  "No Matches": "未找到"
+  "No Matches": "未找到",
+  "Unable to save app settings.": "无法保存应用设置。",
+  "Unable to create the site app.": "无法创建站点应用。",
+  "The embedded Helper is missing.": "内嵌 Helper 缺失。"
 }

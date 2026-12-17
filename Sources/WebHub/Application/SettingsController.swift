@@ -198,13 +198,15 @@ final class SettingsController: NSObject, NSWindowDelegate {
             createStandaloneApps(apps, index: index + 1)
             return
         }
-        if RunnerPackager.ensureApp(for: current, iconPNG: nil) == nil {
-            let alert = NSAlert()
-            alert.messageText = WebHubLanguage.format("Unable to create standalone app for %@", current.name)
-            alert.runModal()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.createStandaloneApps(apps, index: index + 1)
+        RunnerPackager.ensureAppAsync(for: current, iconPNG: nil) { [weak self] url in
+            if url == nil, RunnerPackager.createsStandaloneApps, !RunnerPackager.isChangingStandaloneApps {
+                let alert = NSAlert()
+                alert.messageText = WebHubLanguage.format("Unable to create standalone app for %@", current.name)
+                alert.runModal()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                self?.createStandaloneApps(apps, index: index + 1)
+            }
         }
     }
 

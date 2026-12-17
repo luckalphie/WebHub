@@ -2,204 +2,22 @@ import AppKit
 import WebKit
 import ObjectiveC
 
-// MARK: - 单站点的标签页
-
-final class TabItem {
-    let id = UUID()
-    var webView: WKWebView?
-    var title: String
-    var url: URL
-    var favicon: NSImage?
-    var faviconURL: String?
-    var faviconRequestID = UUID()
-    weak var faviconButton: NSButton?
-    weak var titleButton: NSButton?
-    var titleObservation: NSKeyValueObservation?
-    var urlObservation: NSKeyValueObservation?
-    var unloadWork: DispatchWorkItem?
-    var unloadDeadline: Date?
-    var isUnloadDeferred = false
-    let mediaMonitor = TabMediaMonitor()
-    weak var popupOpener: TabItem?
-    fileprivate var tooltipOwner: TabToolTipOwner?
-
-    init(title: String, url: URL) {
-        self.title = title
-        self.url = url
-    }
-}
-
-private final class TabToolTipOwner: NSObject, NSViewToolTipOwner {
-    weak var controller: SiteWindowController?
-    weak var tab: TabItem?
-
-    init(controller: SiteWindowController, tab: TabItem) {
-        self.controller = controller
-        self.tab = tab
-    }
-
-    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
-              userData data: UnsafeMutableRawPointer?) -> String {
-        guard let controller = controller, let tab = tab else { return "" }
-        return controller.tooltipText(for: tab)
-    }
-}
-
-// 全尺寸内容覆盖标题栏时，空白区域由自定义视图接收鼠标事件。
-private let tabPasteboardType = NSPasteboard.PasteboardType("cn.webhub.tab")
-
-private final class DraggableTabView: AppearanceBackgroundView, NSDraggingSource {
-    let tabID: UUID
-    var onDrop: ((UUID, Int) -> Void)?
-    var pendingIndex: Int?
-    var equalWidthConstraint: NSLayoutConstraint?
-
-    init(tabID: UUID, backgroundColor: NSColor) {
-        self.tabID = tabID
-        super.init(backgroundColor: backgroundColor)
-    }
-
-    required init?(coder: NSCoder) { return nil }
-
-    func enableDragging(on view: NSView) {
-        let pan = NSPanGestureRecognizer(target: self, action: #selector(beginTabDrag(_:)))
-        pan.delaysPrimaryMouseButtonEvents = true
-        view.addGestureRecognizer(pan)
-    }
-
-    @objc private func beginTabDrag(_ gesture: NSPanGestureRecognizer) {
-        guard gesture.state == .began, let event = NSApp.currentEvent, event.type == .leftMouseDragged,
-              let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return }
-        cacheDisplay(in: bounds, to: rep)
-        let image = NSImage(size: bounds.size)
-        image.addRepresentation(rep)
-        let item = NSPasteboardItem()
-        item.setString(tabID.uuidString, forType: tabPasteboardType)
-        let draggingItem = NSDraggingItem(pasteboardWriter: item)
-        draggingItem.setDraggingFrame(bounds, contents: image)
-        beginDraggingSession(with: [draggingItem], event: event, source: self)
-    }
-
-    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        context == .withinApplication ? .move : []
-    }
-
-    func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) { alphaValue = 0.4 }
-
-    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-        alphaValue = 1
-        if operation.contains(.move), let index = pendingIndex { onDrop?(tabID, index) }
-        pendingIndex = nil
-    }
-}
-
-private final class TitlebarBackgroundView: AppearanceBackgroundView {
-    weak var selectedTab: NSView?
-    weak var tabStack: NSStackView?
-    private let insertionMarker = CALayer()
-
-    override init(backgroundColor: NSColor) {
-        super.init(backgroundColor: backgroundColor)
-        registerForDraggedTypes([tabPasteboardType])
-        insertionMarker.backgroundColor = NSColor.controlAccentColor.cgColor
-        insertionMarker.zPosition = 1000
-        insertionMarker.isHidden = true
-        layer?.addSublayer(insertionMarker)
-    }
-
-    required init?(coder: NSCoder) { return nil }
-
-    private func dropTarget(_ sender: NSDraggingInfo) -> (DraggableTabView, Int, CGFloat)? {
-        guard let source = sender.draggingSource as? DraggableTabView,
-              let stack = tabStack, source.superview === stack else { return nil }
-        let point = stack.convert(sender.draggingLocation, from: nil)
-        let others = stack.arrangedSubviews.compactMap { $0 as? DraggableTabView }.filter { $0 !== source }
-        let index = others.filter { $0.frame.midX < point.x }.count
-        let x = index < others.count ? others[index].frame.minX - stack.spacing / 2 : (others.last?.frame.maxX ?? source.frame.minX) + stack.spacing / 2
-        return (source, index, convert(NSPoint(x: x, y: 0), from: stack).x)
-    }
-
-    private func updateDropMarker(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard let (_, _, x) = dropTarget(sender) else { insertionMarker.isHidden = true; return [] }
-        insertionMarker.frame = CGRect(x: x - 1, y: 5, width: 2, height: 30)
-        insertionMarker.isHidden = false
-        return .move
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { updateDropMarker(sender) }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { updateDropMarker(sender) }
-    override func draggingExited(_ sender: NSDraggingInfo?) { insertionMarker.isHidden = true }
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        insertionMarker.isHidden = true
-        guard let (source, index, _) = dropTarget(sender) else { return false }
-        source.pendingIndex = index
-        return true
-    }
-    override func concludeDragOperation(_ sender: NSDraggingInfo?) { insertionMarker.isHidden = true }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        if let tabStack {
-            SiteChromeColors.tabSeparator.setFill()
-            for (left, right) in zip(tabStack.arrangedSubviews, tabStack.arrangedSubviews.dropFirst()) {
-                guard left !== selectedTab, right !== selectedTab else { continue }
-                let leftFrame = convert(left.bounds, from: left)
-                let rightFrame = convert(right.bounds, from: right)
-                let separator = NSRect(x: (leftFrame.maxX + rightFrame.minX) / 2 - 0.5,
-                                       y: leftFrame.midY - 10, width: 1, height: 20)
-                NSBezierPath(roundedRect: separator, xRadius: 0.5, yRadius: 0.5).fill()
-            }
-        }
-        guard let selectedTab, selectedTab.superview != nil else { return }
-        let frame = convert(selectedTab.bounds, from: selectedTab)
-        let radius: CGFloat = 10
-        SiteChromeColors.selectedTab.setFill()
-        let left = NSBezierPath()
-        left.move(to: NSPoint(x: frame.minX - radius, y: frame.minY))
-        left.curve(to: NSPoint(x: frame.minX, y: frame.minY + radius), controlPoint1: NSPoint(x: frame.minX - radius * 0.45, y: frame.minY), controlPoint2: NSPoint(x: frame.minX, y: frame.minY + radius * 0.45))
-        left.line(to: NSPoint(x: frame.minX, y: frame.minY))
-        left.close()
-        left.fill()
-        let right = NSBezierPath()
-        right.move(to: NSPoint(x: frame.maxX, y: frame.minY + radius))
-        right.curve(to: NSPoint(x: frame.maxX + radius, y: frame.minY), controlPoint1: NSPoint(x: frame.maxX, y: frame.minY + radius * 0.45), controlPoint2: NSPoint(x: frame.maxX + radius * 0.45, y: frame.minY))
-        right.line(to: NSPoint(x: frame.maxX, y: frame.minY))
-        right.close()
-        right.fill()
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard let window = window else { return }
-        if event.clickCount == 2 {
-            // 遵循「桌面与程序坞」中窗口标题栏连按的系统设置。
-            let action = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") ?? "Maximize"
-            switch action.lowercased() {
-            case "maximize": window.performZoom(nil)
-            case "minimize": window.performMiniaturize(nil)
-            default: break
-            }
-        } else {
-            window.performDrag(with: event)
-        }
-    }
-}
-
 // MARK: - 站点窗口
 
 final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, NSSearchFieldDelegate, NSTextFieldDelegate {
     private static let maxTabWidth: CGFloat = 150
 
     let appID: String
-    private var appName: String
-    private var homeURL: URL
-    private var siteApp: WebApp
+    var appName: String
+    var homeURL: URL
+    var siteApp: WebApp
     private lazy var websiteDataStore: WKWebsiteDataStore = {
         let store = SharedStorage.dataStore(for: siteApp)
         SharedStorage.applyProxy(networkProxy, to: store)
         return store
     }()
 
-    private var window: NSWindow!
+    var window: NSWindow!
     private var topBar: NSView!
     private var tabBar: NSView!
     private var tabStack: NSStackView!
@@ -211,10 +29,10 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     var bookmarkBarHeight: NSLayoutConstraint!
     var bookmarkStack: NSStackView!
     private var contentHost: NSView!
-    private var findBar: NSView!
-    private var findField: NSSearchField!
-    private var findStatus: NSTextField!
-    private var findRequestID = UUID()
+    var findBar: NSView!
+    var findField: NSSearchField!
+    var findStatus: NSTextField!
+    var findRequestID = UUID()
     private var addressField: NSTextField!
     private var backButton: NSButton!
     private var forwardButton: NSButton!
@@ -223,19 +41,19 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private var newTabButton: NSButton!
 
     var tabs: [TabItem] = []
-    private var activeIndex = 0
+    var activeIndex = 0
     /// 按最近展示顺序记录标签，关闭当前标签时优先回到上一个展示的标签。
     private var tabActivationHistory: [TabItem] = []
     private var running = false
-    private var changingFullScreen = false
+    var changingFullScreen = false
     private var sessionSaveWork: DispatchWorkItem?
-    private var windowFrameSaveWork: DispatchWorkItem?
+    var windowFrameSaveWork: DispatchWorkItem?
     /// 后台标签闲置 5 分钟后卸载，切回时重新加载。
     private let backgroundTabTimeout: TimeInterval = 5 * 60
     /// 本站点窗口专属菜单，等窗口成为 key 时才挂到全局
-    private var siteMenu: NSMenu?
+    var siteMenu: NSMenu?
 
-    private var activeTab: TabItem? {
+    var activeTab: TabItem? {
         guard tabs.indices.contains(activeIndex) else { return nil }
         return tabs[activeIndex]
     }
@@ -582,7 +400,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         loadTab(tab).load(URLRequest(url: url))
     }
 
-    private func loadTab(_ tab: TabItem, popupConfiguration: WKWebViewConfiguration? = nil) -> WKWebView {
+    func loadTab(_ tab: TabItem, popupConfiguration: WKWebViewConfiguration? = nil) -> WKWebView {
         if let webView = tab.webView { return webView }
         let cfg = popupConfiguration ?? WKWebViewConfiguration()
         if popupConfiguration == nil {
@@ -647,7 +465,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         return wv
     }
 
-    private func unloadTab(_ tab: TabItem) {
+    func unloadTab(_ tab: TabItem) {
         tab.unloadWork?.cancel()
         tab.unloadWork = nil
         guard let webView = tab.webView else { return }
@@ -794,7 +612,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         return menu
     }
 
-    private func selectTab(_ index: Int) {
+    func selectTab(_ index: Int) {
         guard tabs.indices.contains(index) else { return }
         let previous = activeTab
         let tab = tabs[index]
@@ -830,7 +648,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         persistSession()
     }
 
-    private func closeTab(at index: Int) {
+    func closeTab(at index: Int) {
         guard tabs.indices.contains(index) else { return }
         let selected = activeTab
         let tab = tabs.remove(at: index)
@@ -1007,7 +825,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         persistSession()
     }
 
-    private func updateTabStackWidth() {
+    func updateTabStackWidth() {
         guard tabStackWidth != nil, tabBar != nil else { return }
         let available = max(0, tabBar.bounds.width - 130)
         let preferred = CGFloat(tabs.count) * Self.maxTabWidth + CGFloat(max(tabs.count - 1, 0)) * tabStack.spacing
@@ -1015,7 +833,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         tabBar.needsDisplay = true
     }
 
-    fileprivate func tooltipText(for tab: TabItem) -> String {
+    func tooltipText(for tab: TabItem) -> String {
         var tooltip = tab.title
         if tab.webView != nil, tab !== activeTab, let deadline = tab.unloadDeadline {
             if tab.isUnloadDeferred {
@@ -1061,11 +879,11 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     })();
     """
 
-    private func updateFaviconButton(for tab: TabItem) {
+    func updateFaviconButton(for tab: TabItem) {
         tab.faviconButton?.image = tab.favicon ?? NSImage(systemSymbolName: "globe", accessibilityDescription: WebHubLanguage.text("Website"))
     }
 
-    private func updateFavicon(for webView: WKWebView, url: String) {
+    func updateFavicon(for webView: WKWebView, url: String) {
         guard let tab = tabs.first(where: { $0.webView === webView }) else { return }
         if url.isEmpty {
             tab.faviconRequestID = UUID()
@@ -1094,18 +912,18 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         }
     }
 
-    private func updateAddress(force: Bool = false) {
+    func updateAddress(force: Bool = false) {
         if !force, addressField.currentEditor() != nil { return }
         guard let tab = activeTab else { return }
         let address = tab.webView?.url?.absoluteString ?? tab.url.absoluteString
         addressField.stringValue = address == "about:blank" ? "" : address
     }
 
-    private func updateWindowTitle(for tab: TabItem) {
+    func updateWindowTitle(for tab: TabItem) {
         window.title = "\(appName) - \(tab.title)"
     }
 
-    private func updateToolbarState() {
+    func updateToolbarState() {
         let wv = activeTab?.webView
         backButton?.isEnabled = wv?.canGoBack ?? false
         forwardButton?.isEnabled = wv?.canGoForward ?? false
@@ -1118,7 +936,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
-    private func saveSessionImmediately() {
+    func saveSessionImmediately() {
         sessionSaveWork?.cancel()
         sessionSaveWork = nil
         let urls = tabs.map { $0.webView?.url?.absoluteString ?? $0.url.absoluteString }
@@ -1129,21 +947,21 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     // MARK: 动作
 
-    @objc private func goBack() { activeTab?.webView?.goBack() }
-    @objc private func goForward() { activeTab?.webView?.goForward() }
-    @objc private func goHome() { activeTab?.webView?.load(URLRequest(url: homeURL)) }
-    @objc private func reload() {
+    @objc func goBack() { activeTab?.webView?.goBack() }
+    @objc func goForward() { activeTab?.webView?.goForward() }
+    @objc func goHome() { activeTab?.webView?.load(URLRequest(url: homeURL)) }
+    @objc func reload() {
         guard let wv = activeTab?.webView else { return }
         if wv.url == nil { wv.load(URLRequest(url: homeURL)) } else { wv.reload() }
     }
 
-    @objc private func newTab() {
+    @objc func newTab() {
         addTab(url: URL(string: "about:blank")!, activate: true, title: WebHubLanguage.text("New Tab"))
         persistSession()
         window.makeFirstResponder(addressField)
     }
 
-    @objc private func openAddress() {
+    @objc func openAddress() {
         let text = addressField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let address = text.contains("://") ? text : "https://\(text)"
@@ -1153,12 +971,12 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         window.makeFirstResponder(activeTab?.webView)
     }
 
-    @objc private func focusAddress() {
+    @objc func focusAddress() {
         window.makeFirstResponder(addressField)
         addressField.selectText(nil)
     }
 
-    @objc private func closeCurrentTab() {
+    @objc func closeCurrentTab() {
         closeTab(at: activeIndex)
     }
 
@@ -1168,16 +986,16 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     // Dock 图标消失，其他站点窗口与 WebHub 主进程完全不受影响。
     // 要退出整个 WebHub（连带所有站点），只有在应用中心窗口里 Cmd+Q。
 
-    @objc private func closeSite() {
+    @objc func closeSite() {
         guard let w = window else { return }
         w.performClose(nil)
     }
 
-    @objc private func hideSite() {
+    @objc func hideSite() {
         window?.orderOut(nil)
     }
 
-    @objc private func aboutSite() {
+    @objc func aboutSite() {
         let alert = NSAlert()
         alert.messageText = appName
         alert.informativeText = homeURL.absoluteString
@@ -1196,7 +1014,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         saveSessionImmediately()
     }
 
-    private func persistWindowFrame() {
+    func persistWindowFrame() {
         windowFrameSaveWork?.cancel()
         windowFrameSaveWork = nil
         guard let window = window, !changingFullScreen, !window.styleMask.contains(.fullScreen) else { return }
@@ -1205,7 +1023,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         AppStore.shared.saveSiteWindowFrame(frame, for: appID)
     }
 
-    private func scheduleWindowFrameSave() {
+    func scheduleWindowFrameSave() {
         windowFrameSaveWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.persistWindowFrame() }
         windowFrameSaveWork = work
@@ -1215,45 +1033,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     // MARK: 菜单
 
     private func buildMenu() {
-        let mainMenu = NSMenu()
-
-        let appItem = NSMenuItem()
-        let appMenu = NSMenu()
-        // ⚠️ 单宿主（Chrome 式）：所有站点窗口共享同一个 NSApplication。
-        // 所以这里的「隐藏 / 退出」**绝不能**用 NSApplication.hide/terminate ——
-        // 那会把整个 WebHub 连同其他站点一起收掉。必须降级成「只作用于本窗口」。
-        appMenu.addItem(withTitle: WebHubLanguage.format("About %@", appName), action: #selector(aboutSite), keyEquivalent: "")
-        let updateItem = NSMenuItem(title: WebHubLanguage.text("Check for Updates…"), action: #selector(UpdateChecker.checkForUpdates(_:)), keyEquivalent: "")
-        updateItem.target = UpdateChecker.shared
-        appMenu.addItem(updateItem)
-        appMenu.addItem(NSMenuItem.separator())
-        let settingsItem = NSMenuItem(title: WebHubLanguage.text("Settings") + "…", action: #selector(LauncherAppDelegate.showSettings(_:)), keyEquivalent: ",")
-        settingsItem.target = NSApp.delegate
-        appMenu.addItem(settingsItem)
-        appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: WebHubLanguage.format("Hide %@", appName), action: #selector(hideSite), keyEquivalent: "h")
-        appMenu.addItem(withTitle: WebHubLanguage.format("Quit %@", appName), action: #selector(closeSite), keyEquivalent: "q")
-        appItem.submenu = appMenu
-        mainMenu.addItem(appItem)
-
-        let editItem = NSMenuItem()
-        editItem.submenu = makeEditMenu()
-        mainMenu.addItem(editItem)
-
-        let navItem = NSMenuItem()
-        let navMenu = NSMenu(title: WebHubLanguage.text("Navigation"))
-        navMenu.addItem(withTitle: WebHubLanguage.text("Back"), action: #selector(goBack), keyEquivalent: "[")
-        navMenu.addItem(withTitle: WebHubLanguage.text("Forward"), action: #selector(goForward), keyEquivalent: "]")
-        navMenu.addItem(withTitle: WebHubLanguage.text("Home"), action: #selector(goHome), keyEquivalent: "H")
-        navMenu.addItem(withTitle: WebHubLanguage.text("Reload"), action: #selector(reload), keyEquivalent: "r")
-        navMenu.addItem(withTitle: WebHubLanguage.text("Open Address"), action: #selector(focusAddress), keyEquivalent: "l")
-        navMenu.addItem(NSMenuItem.separator())
-        navMenu.addItem(withTitle: WebHubLanguage.text("New Tab"), action: #selector(newTab), keyEquivalent: "t")
-        navMenu.addItem(withTitle: WebHubLanguage.text("Close Tab"), action: #selector(closeCurrentTab), keyEquivalent: "w")
-        navItem.submenu = navMenu
-        mainMenu.addItem(navItem)
-
-        mainMenu.addItem(ViewMenu.makeItem())
+        let mainMenu = buildSiteMenu()
 
         // 单宿主下所有站点窗口共享同一个 NSApplication：
         // 不能在这里直接抢全局 mainMenu，否则后开的站点会把前面的菜单顶掉。
@@ -1262,86 +1042,6 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         if window?.isKeyWindow == true {
             WindowHelpMenus.shared.activate(mainMenu)
         }
-    }
-
-    /// 站点菜单里原来没有「编辑」，导致 Cmd+C / Cmd+V 这些依赖菜单项的快捷键不生效
-    /// ——地址栏和网页里选中的文字都复制不出来。标准 Edit 菜单补齐这一步。
-    /// target 留空走响应链，落到当前第一响应者（field editor 或 WKWebView）。
-    private func makeEditMenu() -> NSMenu {
-        let menu = NSMenu(title: WebHubLanguage.text("Edit"))
-        menu.addItem(withTitle: WebHubLanguage.text("Undo"), action: Selector(("undo:")), keyEquivalent: "z")
-        menu.addItem(withTitle: WebHubLanguage.text("Redo"), action: Selector(("redo:")), keyEquivalent: "Z")
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: WebHubLanguage.text("Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        menu.addItem(withTitle: WebHubLanguage.text("Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        menu.addItem(withTitle: WebHubLanguage.text("Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        let pastePlain = NSMenuItem(title: WebHubLanguage.text("Paste and Match Style"), action: #selector(NSTextView.pasteAsPlainText(_:)), keyEquivalent: "v")
-        pastePlain.keyEquivalentModifierMask = [.command, .shift]
-        menu.addItem(pastePlain)
-        menu.addItem(withTitle: WebHubLanguage.text("Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        menu.addItem(.separator())
-        let find = NSMenuItem(title: WebHubLanguage.text("Find in Page"), action: #selector(showFindBar), keyEquivalent: "f")
-        find.target = self
-        menu.addItem(find)
-        let next = NSMenuItem(title: WebHubLanguage.text("Next Match"), action: #selector(findNext), keyEquivalent: "g")
-        next.target = self
-        menu.addItem(next)
-        let previous = NSMenuItem(title: WebHubLanguage.text("Previous Match"), action: #selector(findPrevious), keyEquivalent: "G")
-        previous.target = self
-        menu.addItem(previous)
-        return menu
-    }
-
-    @objc private func showFindBar() {
-        findBar.isHidden = false
-        window.makeFirstResponder(findField)
-        findField.selectText(nil)
-    }
-
-    @objc private func closeFindBar() {
-        findRequestID = UUID()
-        clearFindSelection(in: activeTab?.webView)
-        findBar.isHidden = true
-        findStatus.stringValue = ""
-        window.makeFirstResponder(activeTab?.webView)
-    }
-
-    @objc private func findNext() {
-        if findBar.isHidden { showFindBar() }
-        searchPage(backwards: false)
-    }
-    @objc private func findPrevious() {
-        if findBar.isHidden { showFindBar() }
-        searchPage(backwards: true)
-    }
-
-    private func searchPage(backwards: Bool) {
-        let request = UUID()
-        findRequestID = request
-        guard let webView = activeTab?.webView, !findField.stringValue.isEmpty else {
-            findStatus.stringValue = ""
-            clearFindSelection(in: activeTab?.webView)
-            return
-        }
-        let config = WKFindConfiguration()
-        config.backwards = backwards
-        config.wraps = true
-        webView.find(findField.stringValue, configuration: config) { [weak self, weak webView] result in
-            guard let self, let webView else { return }
-            if self.findBar.isHidden || self.activeTab?.webView !== webView {
-                self.clearFindSelection(in: webView)
-                return
-            }
-            guard self.findRequestID == request else { return }
-            self.findStatus.stringValue = result.matchFound ? "" : WebHubLanguage.text("No Matches")
-        }
-    }
-
-    private func clearFindSelection(in webView: WKWebView?) {
-        guard let webView else { return }
-        // WebKit 的查找指示器独立于 DOM 选区；系统未公开清理接口，运行时检查兼容性。
-        let selector = NSSelectorFromString("_hideFindUI")
-        if webView.responds(to: selector) { webView.perform(selector) }
     }
 
     func controlTextDidChange(_ notification: Notification) {
@@ -1362,463 +1062,5 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             return true
         }
         return false
-    }
-
-    // MARK: WKNavigationDelegate
-
-    /// 本站点的主机名（用于判断链接是否「出站」）
-    private var siteHost: String { (homeURL.host ?? "").lowercased() }
-
-    /// 归一化主机名：小写 + 去掉末尾的点
-    private static func normalizedHost(_ host: String) -> String {
-        var result = host.lowercased()
-        while result.hasSuffix(".") { result.removeLast() }
-        return result
-    }
-
-    /// 当前站点主机和配置的支持域名留在 WebHub；* 表示允许所有域名。
-    private func isSameSite(_ host: String) -> Bool {
-        let target = Self.normalizedHost(host)
-        let site = Self.normalizedHost(siteHost)
-        guard !target.isEmpty else { return false }
-        if !site.isEmpty && target == site { return true }
-        let configuredApp = AppStore.shared.apps.first(where: { $0.id == appID }) ?? siteApp
-        return (configuredApp.supportedDomains ?? []).contains { rawDomain in
-            let domain = Self.normalizedHost(rawDomain)
-            // 通配项只放开网页域名，外部应用协议仍由 externalDestination 分流。
-            if domain == "*" { return true }
-            return !domain.isEmpty && (target == domain || target.hasSuffix(".\(domain)"))
-        }
-    }
-
-    // MARK: 中转链接解包
-
-    /// 站点常把出站链接包一层自己的中转页，例如腾讯文档：
-    ///   https://docs.qq.com/scenario/link.html?url=https%3A%2F%2Fexample.com
-    /// 剥掉这层再判断，否则默认浏览器里也只是停在别人的中转页上。
-    private static let redirectParamNames: Set<String> = [
-        "url", "u", "link", "target", "to", "goto", "redirect",
-        "redirect_uri", "redirect_url", "next", "q", "dest", "destination",
-    ]
-
-    /// 单层解包：查询串里哪个参数的值本身是 http(s) 绝对地址，就把它当作真实目标
-    private static func redirectTarget(of url: URL) -> URL? {
-        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        for item in comps.queryItems ?? [] {
-            guard redirectParamNames.contains(item.name.lowercased()),
-                  let raw = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty,
-                  let inner = URL(string: raw),
-                  let scheme = inner.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https",
-                  let host = inner.host, !host.isEmpty
-            else { continue }
-            return inner
-        }
-        return nil
-    }
-
-    /// 逐层剥到真实地址（限制层数并防环）
-    private static func unwrapRedirects(_ url: URL) -> URL {
-        var current = url
-        var visited: Set<String> = [url.absoluteString]
-        for _ in 0..<3 {
-            guard let next = redirectTarget(of: current),
-                  !visited.contains(next.absoluteString) else { break }
-            visited.insert(next.absoluteString)
-            current = next
-        }
-        return current
-    }
-
-    /// 该用默认浏览器打开的地址；nil 表示留在窗口内
-    private func externalDestination(for url: URL, unwrapRedirects: Bool = true) -> URL? {
-        guard let scheme = url.scheme?.lowercased() else { return nil }
-        if scheme != "http" && scheme != "https" {
-            // WebKit 原生协议留在内部；blob: 依赖网页上下文，单独保留。
-            if WKWebView.handlesURLScheme(scheme) || scheme == "blob" { return nil }
-            // mailto: / tel: / 其他外部应用协议交给系统。
-            return url
-        }
-        let target = unwrapRedirects ? Self.unwrapRedirects(url) : url
-        guard let host = target.host, !host.isEmpty else { return nil }
-        return isSameSite(host) ? nil : target
-    }
-
-    func webView(_ webView: WKWebView,
-                 decidePolicyFor navigationAction: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if navigationAction.shouldPerformDownload,
-           let scheme = navigationAction.request.url?.scheme?.lowercased(),
-           scheme == "blob" || WKWebView.handlesURLScheme(scheme) {
-            decisionHandler(.download)
-            return
-        }
-        // 只拦「用户真的要去别处」的情况：点击链接，或者要开新窗口。
-        // 自动重定向（SSO 回调、登录跳转）不拦 —— 否则会在浏览器里莫名蹦出页面。
-        let isUserClick = navigationAction.navigationType == .linkActivated
-        let wantsNewWindow = navigationAction.targetFrame == nil
-        let scheme = navigationAction.request.url?.scheme?.lowercased()
-        let isWebLink = scheme == "http" || scheme == "https"
-        let isExternalClick = isUserClick && (navigationAction.targetFrame?.isMainFrame == true || !isWebLink)
-
-        if isExternalClick || wantsNewWindow,
-           let url = navigationAction.request.url,
-           let destination = externalDestination(for: url, unwrapRedirects: isUserClick) {
-            // 中转链接直接开真实地址，别让浏览器停在包装页上
-            NSWorkspace.shared.open(destination)
-            decisionHandler(.cancel)
-            return
-        }
-
-        decisionHandler(.allow)
-    }
-
-    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
-                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        let response = navigationResponse.response as? HTTPURLResponse
-        let disposition = response?.value(forHTTPHeaderField: "Content-Disposition")?
-            .split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces).lowercased()
-        let isDownload = disposition == "attachment" || (navigationResponse.isForMainFrame && !navigationResponse.canShowMIMEType)
-        decisionHandler(isDownload ? .download : .allow)
-    }
-
-    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-        SiteDownloads.shared.start(download, in: window)
-    }
-
-    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        SiteDownloads.shared.start(download, in: window)
-    }
-
-    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        updateToolbarState()
-    }
-
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        if let tab = tabs.first(where: { $0.webView === webView }) {
-            tab.favicon = nil
-            tab.faviconURL = nil
-            tab.faviconRequestID = UUID()
-            updateFaviconButton(for: tab)
-        }
-        updateToolbarState()
-        updateAddress()
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        updateToolbarState()
-        updateAddress()
-
-        if !findBar.isHidden, activeTab?.webView === webView { searchPage(backwards: false) }
-
-        guard let tab = tabs.first(where: { $0.webView === webView }) else { return }
-        if let host = webView.url?.host {
-            tab.title = webView.title?.isEmpty == false ? webView.title! : host
-        }
-        if tabs.indices.contains(activeIndex), tabs[activeIndex].webView === webView {
-            updateWindowTitle(for: tab)
-        }
-        webView.evaluateJavaScript("window.__webhubRefreshFavicon?.()", completionHandler: nil)
-        tab.titleButton?.title = tab.title
-        persistSession()
-    }
-
-    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
-        updateAddress()
-    }
-
-    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
-                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        let url = navigationAction.request.url ?? URL(string: "about:blank")!
-        if let destination = externalDestination(for: url, unwrapRedirects: navigationAction.navigationType == .linkActivated) {
-            NSWorkspace.shared.open(destination)
-            return nil
-        }
-
-        let tab = addTab(url: url, activate: false)
-        // 脚本弹窗可能要在登录后通知父页面，关联仍存在时不要卸载其中之一。
-        if navigationAction.navigationType == .other || navigationAction.navigationType == .formSubmitted {
-            tab.popupOpener = tabs.first { $0.webView === webView }
-        }
-        let popup = loadTab(tab, popupConfiguration: configuration)
-        selectTab(tabs.count - 1)
-        return popup
-    }
-
-    func webViewDidClose(_ webView: WKWebView) {
-        guard let index = tabs.firstIndex(where: { $0.webView === webView }) else { return }
-        closeTab(at: index)
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {}
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        let ns = error as NSError
-        guard ns.code != NSURLErrorCancelled else { return }
-        if ns.code == NSURLErrorAppTransportSecurityRequiresSecureConnection {
-            NSLog("ATS blocked: %@", webView.url?.absoluteString ?? "")
-        }
-    }
-
-    // 支持文件上传
-    func webView(_ webView: WKWebView,
-                 runOpenPanelWith parameters: WKOpenPanelParameters,
-                 initiatedByFrame frame: WKFrameInfo,
-                 completionHandler: @escaping ([URL]?) -> Void) {
-        guard let window = window else {
-            completionHandler(nil)
-            return
-        }
-
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = parameters.allowsDirectories
-        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.resolvesAliases = true
-        panel.prompt = WebHubLanguage.text("Choose")
-        panel.beginSheetModal(for: window) { response in
-            completionHandler(response == .OK ? panel.urls : nil)
-        }
-    }
-
-    private func scriptDialog(_ message: String, from frame: WKFrameInfo) -> NSAlert {
-        let alert = NSAlert()
-        let origin = frame.securityOrigin
-        let source = origin.host.isEmpty ? appName : origin.host
-        alert.messageText = WebHubLanguage.format("Message from %@", source)
-        alert.informativeText = message
-        alert.addButton(withTitle: WebHubLanguage.text("OK"))
-        return alert
-    }
-
-    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
-                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
-        guard let window else { completionHandler(); return }
-        scriptDialog(message, from: frame).beginSheetModal(for: webView.window ?? window) { _ in completionHandler() }
-    }
-
-    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
-                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-        guard let window else { completionHandler(false); return }
-        let alert = scriptDialog(message, from: frame)
-        alert.addButton(withTitle: WebHubLanguage.text("Cancel"))
-        alert.beginSheetModal(for: webView.window ?? window) { response in
-            completionHandler(response == .alertFirstButtonReturn)
-        }
-    }
-
-    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
-                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
-                 completionHandler: @escaping (String?) -> Void) {
-        guard let window else { completionHandler(nil); return }
-        let alert = scriptDialog(prompt, from: frame)
-        alert.addButton(withTitle: WebHubLanguage.text("Cancel"))
-        let input = NSTextField(string: defaultText ?? "")
-        input.frame = NSRect(x: 0, y: 0, width: 260, height: input.intrinsicContentSize.height)
-        alert.accessoryView = input
-        alert.window.initialFirstResponder = input
-        alert.beginSheetModal(for: webView.window ?? window) { response in
-            completionHandler(response == .alertFirstButtonReturn ? input.stringValue : nil)
-        }
-    }
-
-    // MARK: 消息
-
-    func userContentController(_ userContentController: WKUserContentController,
-                               didReceive message: WKScriptMessage) {
-        if message.name == "tab",
-           message.frameInfo.isMainFrame,
-           let body = message.body as? [String: Any],
-           body["type"] as? String == "favicon",
-           let url = body["url"] as? String,
-           let webView = message.webView {
-            updateFavicon(for: webView, url: url)
-            return
-        }
-        guard message.name == "autofill",
-              message.frameInfo.isMainFrame,
-              message.frameInfo.securityOrigin.protocol == "https",
-              let body = message.body as? [String: Any],
-              let type = body["type"] as? String,
-              let senderWebView = message.webView,
-              tabs.contains(where: { $0.webView === senderWebView }) else { return }
-
-        let host = message.frameInfo.securityOrigin.host.lowercased()
-        guard !host.isEmpty, senderWebView.url?.host?.lowercased() == host else { return }
-        let store = CredentialStore.shared
-
-        switch type {
-        case "requestCredential":
-            // 页面找到了登录框 → 用已保存的凭据自动填充
-            guard let found = store.find(forHost: host, appID: siteApp.usesIsolatedLogin ? appID : nil) else { return }
-            let user = AutofillScript.jsLiteral(found.credential.username)
-            let pass = AutofillScript.jsLiteral(found.credential.password)
-            senderWebView.evaluateJavaScript(
-                "window.__webhubFill(\(user), \(pass))", in: message.frameInfo,
-                in: .world(name: "WebHub Autofill"), completionHandler: nil)
-
-        case "saveCredential":
-            guard let username = body["username"] as? String,
-                  let password = body["password"] as? String,
-                  !username.isEmpty, !password.isEmpty else { return }
-            let scope = siteApp.usesIsolatedLogin ? appID : nil
-            if let existing = store.load(host: host, appID: scope), existing.username == username, existing.password == password { return }
-            let alert = NSAlert()
-            alert.messageText = WebHubLanguage.text("Save password?")
-            alert.informativeText = host
-            alert.addButton(withTitle: WebHubLanguage.text("Save"))
-            alert.addButton(withTitle: WebHubLanguage.text("Cancel"))
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-            if !store.save(host: host, username: username, password: password, appID: scope) {
-                NSLog("WebHub: Failed to save credential for %@", host)
-            }
-
-        default:
-            break
-        }
-    }
-}
-
-extension SiteWindowController: NSWindowDelegate {
-    func windowWillClose(_ notification: Notification) {
-        windowFrameSaveWork?.cancel()
-        persistWindowFrame()
-        saveSessionImmediately()
-        NotificationCenter.default.removeObserver(self)
-        for tab in tabs { unloadTab(tab) }
-        tabs.removeAll()
-        // 单宿主：窗口没了就告诉 manager，让它收掉本站点的 shim 与 Dock 图标
-        onWindowClosed?()
-    }
-
-    /// 单宿主下菜单是全局的，谁成为 key window 谁切自己那份
-    func windowDidBecomeKey(_ notification: Notification) {
-        if let m = siteMenu, NSApplication.shared.mainMenu !== m {
-            WindowHelpMenus.shared.activate(m)
-        }
-    }
-
-    func windowDidResize(_ notification: Notification) {
-        updateTabStackWidth()
-        guard !changingFullScreen, !window.styleMask.contains(.fullScreen) else { return }
-        scheduleWindowFrameSave()
-    }
-
-    func windowDidMove(_ notification: Notification) {
-        guard !changingFullScreen, !window.styleMask.contains(.fullScreen) else { return }
-        scheduleWindowFrameSave()
-    }
-
-    func windowWillEnterFullScreen(_ notification: Notification) {
-        persistWindowFrame()
-        changingFullScreen = true
-    }
-
-    func windowDidExitFullScreen(_ notification: Notification) {
-        changingFullScreen = false
-        persistWindowFrame()
-    }
-
-    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
-        changingFullScreen = false
-        persistWindowFrame()
-    }
-
-}
-
-/// 地址栏按文字行高居中，避免将边框留白计算为文字高度。
-/// 网页、查找框和地址栏都先处理 Escape；走到窗口仍无人处理时直接消费，
-/// 避免 AppKit 把未响应的取消命令转换成系统警告音。
-private final class SiteWindow: NSWindow {
-    override func cancelOperation(_ sender: Any?) {}
-}
-
-private final class CenteredAddressCell: NSTextFieldCell {
-    override func drawingRect(forBounds rect: NSRect) -> NSRect {
-        var result = super.drawingRect(forBounds: rect)
-        let font = self.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)
-        let height = min(result.height, ceil(font.ascender - font.descender + font.leading))
-        result.origin.y += (result.height - height) / 2
-        result.size.height = height
-        return result
-    }
-}
-
-final class CopyableTextField: NSTextField {
-    override class var cellClass: AnyClass? {
-        get { CenteredAddressCell.self }
-        set { }
-    }
-    override func keyDown(with event: NSEvent) {
-        if handleControlCombo(event) { return }
-        super.keyDown(with: event)
-    }
-
-    /// 进入选中态后按键是发给 field editor（NSTextView）的，keyDown 收不到，
-    /// 所以在 performKeyEquivalent 里再拦一道。
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if handleControlCombo(event) { return true }
-        return super.performKeyEquivalent(with: event)
-    }
-
-    /// Ctrl+C 复制、Ctrl+A 全选（Windows 习惯；不带 Cmd/Alt，免得和系统组合键打架）
-    private func handleControlCombo(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard flags.contains(.control), !flags.contains(.command), !flags.contains(.option),
-              isActive,
-              let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
-        switch key {
-        case "c":
-            copySelection()
-            return true
-        case "a":
-            selectAllInEditor()
-            return true
-        default:
-            return false
-        }
-    }
-
-    /// 鼠标右键菜单里给一个「复制地址」，省得先拖选
-    override func menu(for event: NSEvent) -> NSMenu? {
-        let menu = NSMenu()
-        let copyItem = NSMenuItem(title: WebHubLanguage.text("Copy Address"), action: #selector(copyAll(_:)), keyEquivalent: "")
-        copyItem.target = self
-        menu.addItem(copyItem)
-        return menu
-    }
-
-    @objc private func copyAll(_ sender: Any?) {
-        guard let editor = ensureEditor() else { return }
-        editor.selectAll(nil)
-        editor.copy(nil)
-    }
-
-    private func copySelection() {
-        guard let editor = ensureEditor() as? NSTextView else { return }
-        // 没有选区时按「全选复制」处理，符合地址栏的使用直觉
-        if editor.selectedRange().length == 0 { editor.selectAll(nil) }
-        editor.copy(nil)
-    }
-
-    private func selectAllInEditor() {
-        guard let editor = ensureEditor() else { return }
-        editor.selectAll(nil)
-    }
-
-    /// 只有地址栏自己在编辑态时才吃键，别抢网页里的按键
-    private var isActive: Bool {
-        guard let responder = window?.firstResponder else { return false }
-        if responder === self { return true }
-        if let editor = currentEditor(), responder === editor { return true }
-        return false
-    }
-
-    /// 还没进入编辑态时先把自己设成第一响应者，否则拿不到 field editor
-    private func ensureEditor() -> NSText? {
-        if currentEditor() == nil, let w = window {
-            w.makeFirstResponder(self)
-        }
-        return currentEditor()
     }
 }

@@ -6,6 +6,24 @@ import WebHubIPC
 
 /// 把站点打包成独立的 .app，从而在 Dock 里拥有自己的图标
 enum RunnerPackager {
+    private struct PackageInput {
+        let app: WebApp
+        let iconData: Data?
+        let runnerData: Data
+        let stamp: String
+        let destination: URL
+        let installDirectory: URL
+        let stagingRoot: URL
+        let runtime: Bool
+        let hostBundlePath: String
+    }
+
+    private struct PackageOutput {
+        let finalURL: URL
+        let stagingRoot: URL?
+    }
+
+    private static let packagingQueue = DispatchQueue(label: "cn.webhub.runner-packaging", qos: .utility)
     private static let standaloneKey = "WebHub.createStandaloneApps"
     static var createsStandaloneApps: Bool {
         get { UserDefaults.standard.bool(forKey: standaloneKey) }
@@ -13,6 +31,7 @@ enum RunnerPackager {
     }
     static var hasStandalonePreference: Bool { UserDefaults.standard.object(forKey: standaloneKey) != nil }
     static var isChangingStandaloneApps = false
+    private static var pendingLaunches: Set<String> = []
 
     /// 给 ~/Applications/WebHub Apps 设置 Edge Apps 风格的文件夹图标。
     /// 文件夹不存在时静默跳过。
@@ -22,28 +41,22 @@ enum RunnerPackager {
               let folderIcon = IconBuilder.folderIcon() else { return }
         NSWorkspace.shared.setIcon(folderIcon, forFile: directory.path, options: [])
     }
-    private static var runtimeDir: URL { AppStore.shared.rootDir.appendingPathComponent("runtime-shims", isDirectory: true) }
-    private static var runtimeHelperURL: URL { runtimeDir.appendingPathComponent("WebHubHelper.app", isDirectory: true) }
+
+    private static var runtimeDir: URL {
+        AppStore.shared.rootDir.appendingPathComponent("runtime-shims", isDirectory: true)
+    }
+    static var runtimeHelperURL: URL {
+        runtimeDir.appendingPathComponent("WebHubHelper.app", isDirectory: true)
+    }
+    private static var buildStagingDir: URL {
+        AppStore.shared.rootDir.appendingPathComponent("build-staging", isDirectory: true)
+    }
 
     /// 微信式内嵌 Helper：固定使用主 App 资源中的 Helper，不复制到用户目录。
     static var embeddedHelperURL: URL? {
         guard let url = Bundle.main.resourceURL?.appendingPathComponent("WebHubRunner.app"),
               FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/MacOS/WebHubRunner").path)
         else { return nil }
-        return url
-    }
-
-    /// 生成当前站点最终使用的图标文件，供内嵌 Helper 启动时设置 Dock 图标。
-    private static func runtimeIconURL(for app: WebApp, iconPNG: Data?) -> URL? {
-        let fm = FileManager.default
-        let dir = AppStore.shared.appDataDir(for: app.id)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let glyphData = iconPNG ?? AppStore.shared.iconURL(for: app).flatMap { try? Data(contentsOf: $0) }
-        let glyph = glyphData.flatMap { NSImage(data: $0) }
-        guard let themedIcon = (app.effectiveIconMode == .website ? glyph.flatMap { IconBuilder.composeIcon(glyph: $0, accent: app.accent) } : nil)
-            ?? IconBuilder.nameIcon(name: app.name, accent: app.accent) else { return nil }
-        let url = dir.appendingPathComponent("runtime-icon.png")
-        guard (try? themedIcon.write(to: url)) != nil else { return nil }
         return url
     }
 
@@ -124,70 +137,82 @@ enum RunnerPackager {
         }
     }
 
-    /// 未开启独立 App 时只使用一个共用 Helper。Helper 不保存站点身份，
-    /// 站点 ID 通过启动参数传入，因此不会为每个站点生成临时 .app。
-    static func ensureRuntimeHelper(for app: WebApp, iconPNG: Data?) -> URL? {
-        let fm = FileManager.default
-        let bundleURL = runtimeHelperURL
-        let macosDir = bundleURL.appendingPathComponent("Contents/MacOS")
-        do { try fm.createDirectory(at: macosDir, withIntermediateDirectories: true) } catch { return nil }
-        guard let src = runnerBinaryPath(),
-              let size = (try? fm.attributesOfItem(atPath: src))?[.size] as? NSNumber,
-              size.intValue >= 50_000 else { return nil }
-        let dest = macosDir.appendingPathComponent("WebHubRunner")
-        if (try? Data(contentsOf: URL(fileURLWithPath: src))) != (try? Data(contentsOf: dest)) {
-            try? fm.removeItem(at: dest)
-            guard (try? fm.copyItem(atPath: src, toPath: dest.path)) != nil else { return nil }
-            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
-        }
-        let resDir = bundleURL.appendingPathComponent("Contents/Resources")
-        do { try fm.createDirectory(at: resDir, withIntermediateDirectories: true) } catch { return nil }
-        let glyphData = iconPNG ?? AppStore.shared.iconURL(for: app).flatMap { try? Data(contentsOf: $0) }
-        let glyph = glyphData.flatMap { NSImage(data: $0) }
-        let themedIcon = (app.effectiveIconMode == .website ? glyph.flatMap { IconBuilder.composeIcon(glyph: $0, accent: app.accent) } : nil)
-            ?? IconBuilder.nameIcon(name: app.name, accent: app.accent)
-        var iconName = "AppIcon"
-        if let png = themedIcon {
-            let hash = SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()
-            iconName = "AppIcon-\(hash.prefix(12))"
-            let icnsURL = resDir.appendingPathComponent("\(iconName).icns")
-            if !IconBuilder.icns(fromPNG: png, to: icnsURL) { iconName = "AppIcon" }
-            if let resources = try? fm.contentsOfDirectory(at: resDir, includingPropertiesForKeys: nil) {
-                for oldIcon in resources where oldIcon.pathExtension == "icns" && oldIcon != icnsURL {
-                    try? fm.removeItem(at: oldIcon)
+    /// 清理上次进程中断留下的临时包；正式包只有完整签名后才会从暂存目录移入。
+    static func removeStaleBuildArtifacts() {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: buildStagingDir, includingPropertiesForKeys: nil
+        ) else { return }
+        for entry in entries { try? FileManager.default.removeItem(at: entry) }
+    }
+
+    private static func makeStagingRoot() -> URL {
+        buildStagingDir.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+    }
+
+    private static func makeRuntimeIcon(
+        for app: WebApp,
+        iconPNG: Data?,
+        destination: URL
+    ) -> Bool {
+        let glyph = iconPNG.flatMap { NSImage(data: $0) }
+        guard let png = (app.effectiveIconMode == .website
+                ? glyph.flatMap { IconBuilder.composeIcon(glyph: $0, accent: app.accent) }
+                : nil)
+                ?? IconBuilder.nameIcon(name: app.name, accent: app.accent) else { return false }
+        return (try? png.write(to: destination, options: .atomic)) != nil
+    }
+
+    /// 未开启独立 App 时只在后台生成站点图标，运行器始终复用宿主内嵌 Helper。
+    private static func ensureRuntimeIconAsync(
+        for app: WebApp,
+        iconPNG: Data?,
+        completion: @escaping (URL?) -> Void
+    ) {
+        let stagingRoot = makeStagingRoot()
+        let stagedIcon = stagingRoot.appendingPathComponent("runtime-icon.png")
+        packagingQueue.async {
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+            } catch {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let generated = autoreleasepool {
+                makeRuntimeIcon(for: app, iconPNG: iconPNG, destination: stagedIcon)
+            }
+            DispatchQueue.main.async {
+                defer { try? fm.removeItem(at: stagingRoot) }
+                guard generated,
+                      AppStore.shared.apps.first(where: { $0.id == app.id }) == app else {
+                    completion(nil)
+                    return
                 }
+                let destination = AppStore.shared.appDataDir(for: app.id).appendingPathComponent("runtime-icon.png")
+                completion(installFile(stagedIcon, at: destination) ? destination : nil)
             }
         }
-        let info: [String: Any] = [
-            "CFBundleExecutable": "WebHubRunner",
-            "CFBundleIdentifier": "cn.webhub.runtime-helper",
-            "CFBundleName": app.name,
-            "CFBundleDisplayName": app.name,
-            "CFBundleIconFile": iconName,
-            "CFBundlePackageType": "APPL",
-            "CFBundleShortVersionString": "1.0",
-            "CFBundleVersion": "1",
-            "LSMinimumSystemVersion": "14.0",
-            "NSHighResolutionCapable": true,
-            "LSUIElement": false,
-            WebHubIPC.hostPathKey: Bundle.main.bundlePath
-        ]
-        let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
-        guard (info as NSDictionary).write(to: plistURL, atomically: true) else { return nil }
-        let sign = Process()
-        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        sign.arguments = ["--force", "--deep", "--sign", "-", bundleURL.path]
-        sign.standardError = FileHandle.nullDevice
-        sign.standardOutput = FileHandle.nullDevice
-        try? sign.run(); sign.waitUntilExit()
-        return bundleURL
     }
 
     /// 清理旧版本生成在 Application Support 中的 runtime shim。
     static func removeLegacyRuntimeShims() {
         guard let entries = try? FileManager.default.contentsOfDirectory(at: runtimeDir, includingPropertiesForKeys: nil) else { return }
+        let running = NSWorkspace.shared.runningApplications.filter {
+            !$0.isTerminated && $0.bundleIdentifier == "cn.webhub.runtime-helper"
+        }
         for entry in entries where entry.pathExtension == "app" {
-            try? FileManager.default.removeItem(at: entry)
+            let path = entry.resolvingSymlinksInPath().path
+            if let process = running.first(where: {
+                $0.bundleURL?.resolvingSymlinksInPath().path == path
+            }) {
+                // 旧版 Helper 没有宿主存活监控；先正常退出，确认结束后再删除包。
+                process.terminate()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    if process.isTerminated { try? FileManager.default.removeItem(at: entry) }
+                }
+            } else {
+                try? FileManager.default.removeItem(at: entry)
+            }
         }
     }
 
@@ -215,16 +240,18 @@ enum RunnerPackager {
 
     /// 包内容指纹：站点信息 + 源运行器哈希 + 图标标识。
     /// 用来判断「现有包是否已经是最新的」，避免每次点图标都重写二进制并重签。
-    private static func stampText(for app: WebApp, bundleURL: URL) -> String? {
-        guard let src = runnerBinaryPath(),
-              let sourceData = try? Data(contentsOf: URL(fileURLWithPath: src)), !sourceData.isEmpty
-        else { return nil }
-        let runnerHash = SHA256.hash(data: sourceData).map { String(format: "%02x", $0) }.joined()
-        let iconKey = AppStore.shared.iconURL(for: app)
-            .flatMap { try? Data(contentsOf: $0) }
-            .map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() } ?? ""
+    private static func makeStampText(
+        for app: WebApp,
+        runnerData: Data,
+        iconData: Data?,
+        hostBundlePath: String
+    ) -> String {
+        let runnerHash = SHA256.hash(data: runnerData).map { String(format: "%02x", $0) }.joined()
+        let iconKey = iconData.map {
+            SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined()
+        } ?? ""
         // 图标绘制规则变化时更新版本，使已有站点包重新生成图标。
-        return "icon-v13|\(app.id)|\(app.name)|\(app.url)|\(app.iconURL ?? "")|\(app.accent)|\(app.effectiveIconMode.rawValue)|\(runnerHash)|\(iconKey)"
+        return "icon-v14|\(app.id)|\(app.name)|\(app.url)|\(app.iconURL ?? "")|\(app.accent)|\(app.effectiveIconMode.rawValue)|\(runnerHash)|\(iconKey)|\(hostBundlePath)"
     }
 
     private static func stampURL(_ bundleURL: URL) -> URL {
@@ -238,101 +265,64 @@ enum RunnerPackager {
         return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate), nil) == errSecSuccess
     }
 
-    /// 包已是最新且二进制完整时返回 true —— 此时完全跳过覆盖与重签
-    private static func isUpToDate(_ app: WebApp, _ bundleURL: URL) -> Bool {
-        guard let want = stampText(for: app, bundleURL: bundleURL),
-              let have = try? String(contentsOf: stampURL(bundleURL), encoding: .utf8),
-              have.trimmingCharacters(in: .whitespacesAndNewlines) == want
+    /// 包已是最新且二进制完整时返回 true —— 此时完全跳过覆盖与重签。
+    private static func isUpToDate(_ input: PackageInput) -> Bool {
+        guard let have = try? String(contentsOf: stampURL(input.destination), encoding: .utf8),
+              have.trimmingCharacters(in: .whitespacesAndNewlines) == input.stamp
         else { return false }
-        // 重签名会改变二进制大小；通过签名校验确认完整性，不能与源文件大小比较。
-        return hasValidSignature(bundleURL)
+        return hasValidSignature(input.destination)
     }
 
-    /// 生成（或更新）某站点的独立 app 包，返回可 open 的 URL
-    @discardableResult
-    static func ensureApp(for app: WebApp, iconPNG: Data?, runtime: Bool = false) -> URL? {
-        guard !isChangingStandaloneApps, runtime || createsStandaloneApps else { return nil }
+    /// 只在暂存目录构建并签名；主线程确认配置仍匹配后才安装正式包。
+    private static func buildPackage(_ input: PackageInput) -> PackageOutput? {
         let fm = FileManager.default
-        let store = AppStore.shared
-        let bundleURL = bundleURL(for: app, runtime: runtime)
-        let existed = fm.fileExists(atPath: bundleURL.path)
-
-        // 已经是最新的包：不覆盖二进制、不重签，直接启动。
-        // ⚠️ 这一步很关键：如果每次都 codesign --force 重写包，
-        // 一旦此时主 App 正在重新编译（内嵌的 WebHubRunner 被删/在建），
-        // 新进程会拿到残缺二进制，启动后 0.4s 内在 WebKit 初始化里崩掉。
-        if existed, isUpToDate(app, bundleURL) {
-            return bundleURL
+        if fm.fileExists(atPath: input.destination.path), isUpToDate(input) {
+            return PackageOutput(finalURL: input.destination, stagingRoot: nil)
         }
 
-        // 站点改名后旧包要清掉，否则 Dock 里会多留一个旧名字的图标
-        if let siblings = try? fm.contentsOfDirectory(at: runtime ? runtimeDir : store.runnerDir,
-                                                      includingPropertiesForKeys: nil) {
-            for url in siblings where url.pathExtension == "app"
-                && url.standardizedFileURL != bundleURL.standardizedFileURL {
-                let p = url.appendingPathComponent("Contents/Info.plist")
-                guard let d = try? Data(contentsOf: p),
-                      let obj = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
-                      let dict = obj as? [String: Any],
-                      dict["WebHubAppID"] as? String == app.id else { continue }
-                try? fm.removeItem(at: url)
-            }
+        let root = input.stagingRoot
+        let bundleURL = root.appendingPathComponent("WebHubRunner.app", isDirectory: true)
+        var keepStaging = false
+        defer {
+            if !keepStaging { try? fm.removeItem(at: root) }
         }
         let macosDir = bundleURL.appendingPathComponent("Contents/MacOS")
         let resDir = bundleURL.appendingPathComponent("Contents/Resources")
-
         do {
             try fm.createDirectory(at: macosDir, withIntermediateDirectories: true)
             try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
-        } catch { return nil }
-
-        // 复制运行器二进制（每次都覆盖，保证版本一致）
-        guard let src = runnerBinaryPath() else { return nil }
-        // 主 App 正在重新编译时，内嵌的 WebHubRunner 可能处于被删除/半写入状态。
-        // 这种残缺二进制拷进站点包会让新进程 0.4s 内在 WebKit 初始化里崩掉，
-        // 所以这里直接拒绝打包，宁可这次启动失败也不要产出一个必然崩溃的包。
-        if let size = (try? fm.attributesOfItem(atPath: src))?[.size] as? NSNumber,
-           size.intValue < 50_000 {
+        } catch {
             return nil
         }
-        let dest = macosDir.appendingPathComponent("WebHubRunner")
-        let srcData = try? Data(contentsOf: URL(fileURLWithPath: src))
-        let destData = try? Data(contentsOf: dest)
-        if srcData != destData {
-            try? fm.removeItem(at: dest)
-            guard (try? fm.copyItem(atPath: src, toPath: dest.path)) != nil else { return nil }
-            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
+
+        let executable = macosDir.appendingPathComponent("WebHubRunner")
+        do {
+            try input.runnerData.write(to: executable, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        } catch {
+            return nil
         }
 
-        // 图标
         var iconName = ""
-        let glyphData = iconPNG ?? store.iconURL(for: app).flatMap({ try? Data(contentsOf: $0) })
-        let glyph = glyphData.flatMap { NSImage(data: $0) }
-        let themedIcon = (app.effectiveIconMode == .website ? glyph.flatMap { IconBuilder.composeIcon(glyph: $0, accent: app.accent) } : nil)
-            ?? IconBuilder.nameIcon(name: app.name, accent: app.accent)
+        let glyph = input.iconData.flatMap { NSImage(data: $0) }
+        let themedIcon = (input.app.effectiveIconMode == .website
+            ? glyph.flatMap { IconBuilder.composeIcon(glyph: $0, accent: input.app.accent) }
+            : nil)
+            ?? IconBuilder.nameIcon(name: input.app.name, accent: input.app.accent)
         if let png = themedIcon {
             let iconHash = SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()
             iconName = "AppIcon-\(iconHash.prefix(12))"
             let icnsURL = resDir.appendingPathComponent("\(iconName).icns")
-            if IconBuilder.icns(fromPNG: png, to: icnsURL) {
-                // 图标文件名随内容变化，绕开 Launch Services 按 bundle 和路径复用的旧图标缓存。
-                if let resources = try? fm.contentsOfDirectory(at: resDir, includingPropertiesForKeys: nil) {
-                    for oldIcon in resources where oldIcon.lastPathComponent.hasPrefix("AppIcon-")
-                        && oldIcon.pathExtension == "icns" && oldIcon != icnsURL {
-                        try? fm.removeItem(at: oldIcon)
-                    }
-                }
-            } else {
+            if !IconBuilder.icns(fromPNG: png, to: icnsURL) {
                 iconName = ""
             }
         }
 
-        // Info.plist
         var info: [String: Any] = [
-            "CFBundleDisplayName": app.name,
-            "CFBundleName": app.name,
+            "CFBundleDisplayName": input.app.name,
+            "CFBundleName": input.app.name,
             "CFBundleExecutable": "WebHubRunner",
-            "CFBundleIdentifier": "cn.webhub.runner.\(app.id)",
+            "CFBundleIdentifier": "cn.webhub.runner.\(input.app.id)",
             "CFBundleIconFile": iconName.isEmpty ? "AppIcon" : iconName,
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": "1.0",
@@ -345,36 +335,22 @@ enum RunnerPackager {
                 "NSAllowsArbitraryLoadsInWebContent": true,
                 "NSAllowsLocalNetworking": true
             ],
-            "WebHubAppID": app.id,
-            "WebHubAppName": app.name,
-            "WebHubAppURL": app.url
+            "WebHubAppID": input.app.id,
+            "WebHubAppName": input.app.name,
+            "WebHubAppURL": input.app.url
         ]
-        // 单宿主：shim 本身只占 Dock 位，真正开窗的是宿主。
-        // 宿主没在跑时 shim 会用它把 WebHub 拉起来。
-        // 只在 .app 形态下写：`swift run` 出来的裸二进制不是能 open 的应用。
-        let hostPath = Bundle.main.bundlePath
+        // 宿主没运行时，独立站点包用当前宿主路径拉起 WebHub。
+        let hostPath = input.hostBundlePath
         if hostPath.hasSuffix(".app") { info[WebHubIPC.hostPathKey] = hostPath }
-        let plist = info as NSDictionary
         let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
-        guard (plist as NSDictionary).write(to: plistURL, atomically: true) else { return nil }
-
-        // 指纹是普通资源，必须在签名前写入；放在 Contents 根目录会被当成嵌套代码。
-        guard let stamp = stampText(for: app, bundleURL: bundleURL) else { return nil }
+        guard (info as NSDictionary).write(to: plistURL, atomically: true) else { return nil }
         do {
-            let legacyStamp = bundleURL.appendingPathComponent("Contents/.webhub-stamp")
-            if fm.fileExists(atPath: legacyStamp.path) { try fm.removeItem(at: legacyStamp) }
-            try stamp.write(to: stampURL(bundleURL), atomically: true, encoding: .utf8)
+            try input.stamp.write(to: stampURL(bundleURL), atomically: true, encoding: .utf8)
         } catch {
-            NSLog("[WebHub] 写入站点应用指纹失败（%@）：%@", app.id, error.localizedDescription)
+            NSLog("[WebHub] 写入站点应用指纹失败（%@）：%@", input.app.id, error.localizedDescription)
             return nil
         }
-        // 签名失败时移除指纹，防止下次误判为已完成打包。
-        var signingSucceeded = false
-        defer {
-            if !signingSucceeded { try? fm.removeItem(at: stampURL(bundleURL)) }
-        }
 
-        // 包内只有主可执行文件，无需递归签名普通资源。
         let sign = Process()
         sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
         sign.arguments = ["--force", "--sign", "-", bundleURL.path]
@@ -383,64 +359,239 @@ enum RunnerPackager {
         do {
             try sign.run()
         } catch {
-            NSLog("[WebHub] 启动站点应用签名失败（%@）：%@", app.id, error.localizedDescription)
+            NSLog("[WebHub] 启动站点应用签名失败（%@）：%@", input.app.id, error.localizedDescription)
             return nil
         }
         sign.waitUntilExit()
         guard sign.terminationReason == .exit, sign.terminationStatus == 0 else {
-            NSLog("[WebHub] 站点应用签名失败（%@），退出状态：%d", app.id, sign.terminationStatus)
+            NSLog("[WebHub] 站点应用签名失败（%@），退出状态：%d", input.app.id, sign.terminationStatus)
             return nil
         }
         guard hasValidSignature(bundleURL) else {
-            NSLog("[WebHub] 站点应用签名校验失败（%@）", app.id)
+            NSLog("[WebHub] 站点应用签名校验失败（%@）", input.app.id)
             return nil
         }
-        signingSucceeded = true
-        return bundleURL
+        keepStaging = true
+        return PackageOutput(finalURL: input.destination, stagingRoot: root)
+    }
+
+    private static func makePackageInput(
+        for app: WebApp,
+        iconPNG: Data?,
+        runtime: Bool
+    ) -> PackageInput? {
+        guard let sourcePath = runnerBinaryPath(),
+              let runnerData = try? Data(contentsOf: URL(fileURLWithPath: sourcePath)),
+              runnerData.count >= 50_000 else { return nil }
+        let iconData = iconPNG ?? AppStore.shared.iconURL(for: app)
+            .flatMap { try? Data(contentsOf: $0) }
+        let installDirectory = runtime ? AppStore.shared.appDataDir(for: app.id) : AppStore.shared.runnerDir
+        let destination = bundleURL(for: app, runtime: runtime)
+        return PackageInput(
+            app: app,
+            iconData: iconData,
+            runnerData: runnerData,
+            stamp: makeStampText(
+                for: app,
+                runnerData: runnerData,
+                iconData: iconData,
+                hostBundlePath: Bundle.main.bundlePath
+            ),
+            destination: destination,
+            installDirectory: installDirectory,
+            stagingRoot: makeStagingRoot(),
+            runtime: runtime,
+            hostBundlePath: Bundle.main.bundlePath
+        )
+    }
+
+    static func ensureAppAsync(
+        for app: WebApp,
+        iconPNG: Data?,
+        runtime: Bool = false,
+        completion: @escaping (URL?) -> Void
+    ) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async {
+                ensureAppAsync(for: app, iconPNG: iconPNG, runtime: runtime, completion: completion)
+            }
+            return
+        }
+        guard !isChangingStandaloneApps, runtime || createsStandaloneApps else {
+            completion(nil)
+            return
+        }
+        guard let input = makePackageInput(for: app, iconPNG: iconPNG, runtime: runtime) else {
+            completion(nil)
+            return
+        }
+
+        packagingQueue.async {
+            let output = autoreleasepool { buildPackage(input) }
+            DispatchQueue.main.async {
+                guard let output else {
+                    completion(nil)
+                    return
+                }
+                guard AppStore.shared.apps.first(where: { $0.id == app.id }) == app,
+                      runtime || (createsStandaloneApps && !isChangingStandaloneApps) else {
+                    if let root = output.stagingRoot { try? FileManager.default.removeItem(at: root) }
+                    completion(nil)
+                    return
+                }
+                guard let stagedRoot = output.stagingRoot else {
+                    completion(output.finalURL)
+                    return
+                }
+                defer { try? FileManager.default.removeItem(at: stagedRoot) }
+                let stagedBundle = stagedRoot.appendingPathComponent("WebHubRunner.app", isDirectory: true)
+                guard installBundle(stagedBundle, at: output.finalURL, for: input) else {
+                    completion(nil)
+                    return
+                }
+                completion(output.finalURL)
+            }
+        }
+    }
+
+    private static func installBundle(_ staged: URL, at destination: URL, for input: PackageInput) -> Bool {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        } catch {
+            return false
+        }
+
+        let backup = destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).previous-\(UUID().uuidString)")
+        let hadExisting = fm.fileExists(atPath: destination.path)
+        do {
+            if hadExisting { try fm.moveItem(at: destination, to: backup) }
+            try fm.moveItem(at: staged, to: destination)
+        } catch {
+            if hadExisting, !fm.fileExists(atPath: destination.path) {
+                try? fm.moveItem(at: backup, to: destination)
+            }
+            return false
+        }
+        if hadExisting { try? fm.removeItem(at: backup) }
+
+        // 站点改名后旧包要清掉，否则 Dock 里会多留一个旧名字的图标。
+        if let siblings = try? fm.contentsOfDirectory(
+            at: input.installDirectory, includingPropertiesForKeys: nil
+        ) {
+            for sibling in siblings where sibling.pathExtension == "app"
+                && sibling.standardizedFileURL != destination.standardizedFileURL
+                && appID(in: sibling) == input.app.id {
+                try? fm.removeItem(at: sibling)
+            }
+        }
+        return true
+    }
+
+    private static func installFile(_ staged: URL, at destination: URL) -> Bool {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let backup = destination.deletingLastPathComponent()
+                .appendingPathComponent(".\(destination.lastPathComponent).previous-\(UUID().uuidString)")
+            let hadExisting = fm.fileExists(atPath: destination.path)
+            if hadExisting { try fm.moveItem(at: destination, to: backup) }
+            do {
+                try fm.moveItem(at: staged, to: destination)
+            } catch {
+                if hadExisting { try? fm.moveItem(at: backup, to: destination) }
+                throw error
+            }
+            if hadExisting { try? fm.removeItem(at: backup) }
+            return true
+        } catch {
+            return false
+        }
     }
 
     static func removeApp(_ app: WebApp) {
-        let dir = AppStore.shared.runnerDir
-        for url in [dir.appendingPathComponent("\(app.id).app"), bundleURL(for: app), bundleURL(for: app, runtime: true)] {
-            guard appID(in: url) == app.id else { continue }
-            try? FileManager.default.removeItem(at: url)
+        let fm = FileManager.default
+        let directories = [AppStore.shared.runnerDir, AppStore.shared.appDataDir(for: app.id)]
+        for directory in directories {
+            guard let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { continue }
+            for url in entries where url.pathExtension == "app" && appID(in: url) == app.id {
+                try? fm.removeItem(at: url)
+            }
         }
+    }
+
+    /// 参数位置固定，图标生成失败时也传空字符串，避免把应用名错当成图标路径。
+    static func helperArguments(for app: WebApp, runtimeIconPath: String?) -> [String] {
+        [app.id, runtimeIconPath ?? "", app.name]
     }
 
     /// 打开站点窗口
     static func launch(app: WebApp) {
         guard !isChangingStandaloneApps else { return }
-        if SiteWindowManager.shared.openSiteIDs.contains(app.id) {
+        if SiteWindowManager.shared.hasRunningShim(for: app.id) {
             SiteWindowManager.shared.activate(app.id)
             return
         }
+        guard pendingLaunches.insert(app.id).inserted else { return }
         let iconData = AppStore.shared.iconURL(for: app).flatMap { try? Data(contentsOf: $0) }
-        let bundle: URL
         if createsStandaloneApps {
-            guard let standalone = ensureApp(for: app, iconPNG: iconData) else { return }
-            bundle = standalone
+            ensureAppAsync(for: app, iconPNG: iconData) { url in
+                pendingLaunches.remove(app.id)
+                guard let current = AppStore.shared.apps.first(where: { $0.id == app.id }),
+                      current == app else { return }
+                guard let url else {
+                    if !isChangingStandaloneApps {
+                        if createsStandaloneApps {
+                            showOpenFailure(current, detail: WebHubLanguage.text("Unable to create the site app."))
+                        } else {
+                            launch(app: current)
+                        }
+                    }
+                    return
+                }
+                open(bundle: url, app: current, runtimeIconPath: nil, standalone: true)
+            }
         } else {
-            guard let helper = embeddedHelperURL else { return }
-            bundle = helper
+            guard let helper = embeddedHelperURL else {
+                pendingLaunches.remove(app.id)
+                showOpenFailure(app, detail: WebHubLanguage.text("The embedded Helper is missing."))
+                return
+            }
+            ensureRuntimeIconAsync(for: app, iconPNG: iconData) { iconURL in
+                pendingLaunches.remove(app.id)
+                guard let current = AppStore.shared.apps.first(where: { $0.id == app.id }),
+                      current == app else { return }
+                if createsStandaloneApps, !isChangingStandaloneApps {
+                    launch(app: current)
+                    return
+                }
+                open(bundle: helper, app: current, runtimeIconPath: iconURL?.path, standalone: false)
+            }
         }
+    }
+
+    private static func showOpenFailure(_ app: WebApp, detail: String) {
+        let present = {
+            let alert = NSAlert()
+            alert.messageText = WebHubLanguage.format("Unable to open %@", app.name)
+            alert.informativeText = detail
+            alert.runModal()
+        }
+        if Thread.isMainThread { present() } else { DispatchQueue.main.async(execute: present) }
+    }
+
+    private static func open(bundle: URL, app: WebApp, runtimeIconPath: String?, standalone: Bool) {
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = true
         // 共用内嵌 Helper 不在 Info.plist 固定站点身份，必须通过参数传入。
-        if !createsStandaloneApps {
-            var arguments = [app.id]
-            if let iconPath = runtimeIconURL(for: app, iconPNG: iconData)?.path { arguments.append(iconPath) }
-            arguments.append(app.name)
+        if !standalone {
             cfg.createsNewApplicationInstance = true
-            cfg.arguments = arguments
+            cfg.arguments = helperArguments(for: app, runtimeIconPath: runtimeIconPath)
         }
         NSWorkspace.shared.openApplication(at: bundle, configuration: cfg) { _, error in
             if let error = error {
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = WebHubLanguage.format("Unable to open %@", app.name)
-                    alert.informativeText = error.localizedDescription
-                    alert.runModal()
-                }
+                showOpenFailure(app, detail: error.localizedDescription)
             }
         }
     }

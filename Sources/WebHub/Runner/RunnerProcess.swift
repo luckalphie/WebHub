@@ -8,6 +8,17 @@ struct RunnerProcess {
     private let bundleURL: URL
     private let bundleID: String
 
+    var processIdentifier: pid_t { pid }
+    var isStillRunning: Bool {
+        guard !application.isTerminated,
+              let current = NSRunningApplication(processIdentifier: pid),
+              !current.isTerminated,
+              current.launchDate == launchDate,
+              current.bundleIdentifier == bundleID,
+              current.bundleURL?.resolvingSymlinksInPath() == bundleURL else { return false }
+        return true
+    }
+
     init?(pid: pid_t, appID: String) {
         guard pid > 1, let app = NSRunningApplication(processIdentifier: pid) else { return nil }
         self.init(application: app, appID: appID)
@@ -19,10 +30,12 @@ struct RunnerProcess {
               let launchDate = application.launchDate, let url = application.bundleURL?.resolvingSymlinksInPath(),
               let bundleID = application.bundleIdentifier else { return nil }
         let embedded = RunnerPackager.embeddedHelperURL?.resolvingSymlinksInPath()
+        let runtime = RunnerPackager.runtimeHelperURL.resolvingSymlinksInPath()
         let standaloneDir = AppStore.shared.runnerDir.resolvingSymlinksInPath()
         let isEmbedded = url == embedded && bundleID == "cn.webhub.runner.template"
+        let isRuntime = url == runtime && bundleID == "cn.webhub.runtime-helper"
         let isStandalone = url.deletingLastPathComponent() == standaloneDir && RunnerPackager.appID(in: url) == appID && bundleID == "cn.webhub.runner.\(appID)"
-        guard isEmbedded || isStandalone else { return nil }
+        guard isEmbedded || isRuntime || isStandalone else { return nil }
         self.application = application
         self.pid = pid
         self.launchDate = launchDate

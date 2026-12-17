@@ -7,10 +7,12 @@ import AppKit
 // 发现已有实例就把它叫到前台，自己安静退出。
 if let bundleID = Bundle.main.bundleIdentifier {
     let myPID = ProcessInfo.processInfo.processIdentifier
-    let existing = NSRunningApplication
+    let others = NSRunningApplication
         .runningApplications(withBundleIdentifier: bundleID)
-        .first { $0.processIdentifier != myPID }
-    if let existing {
+        .filter { $0.processIdentifier != myPID }
+    // 两个实例同时启动时可能互相看见对方；最低 PID 留下，避免两边都退出。
+    if let existing = others.min(by: { $0.processIdentifier < $1.processIdentifier }),
+       existing.processIdentifier < myPID {
         _ = existing.activate()
         exit(0)
     }

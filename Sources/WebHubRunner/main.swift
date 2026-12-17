@@ -15,6 +15,7 @@ final class ShimDelegate: NSObject, NSApplicationDelegate {
     private var appID = ""
     private var appName = "Web App"
     private var didLaunchHost = false
+    private var hostMonitor: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let info = Bundle.main.infoDictionary ?? [:]
@@ -90,7 +91,9 @@ final class ShimDelegate: NSObject, NSApplicationDelegate {
               let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines))
         else { return nil }
         // pid 可能已被复用：确认它确实是活着的 WebHub
-        guard kill(pid, 0) == 0 else { return nil }
+        guard kill(pid, 0) == 0,
+              NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+                == WebHubIPC.launcherBundleIdentifier else { return nil }
         return pid
     }
 
@@ -111,7 +114,20 @@ final class ShimDelegate: NSObject, NSApplicationDelegate {
         let status = CFMessagePortSendRequest(
             remote, WebHubIPC.messageID, data as CFData, 2.0, 2.0, nil, nil
         )
-        return status == kCFMessagePortSuccess
+        guard status == kCFMessagePortSuccess else { return false }
+        startMonitoringHost()
+        return true
+    }
+
+    /// WebHub 崩溃或被强制结束时不会逐个通知 Helper，Helper 需要自行退出，避免留下孤儿 Dock 图标。
+    private func startMonitoringHost() {
+        guard hostMonitor == nil else { return }
+        hostMonitor = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, ShimDelegate.hostPID() == nil else { return }
+            self.hostMonitor?.invalidate()
+            self.hostMonitor = nil
+            NSApp.terminate(nil)
+        }
     }
 
     /// 宿主可能还没启动（用户直接从 Dock 点了站点图标）。
@@ -133,12 +149,27 @@ final class ShimDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func launchHost() {
-        guard let path = Bundle.main.infoDictionary?[WebHubIPC.hostPathKey] as? String,
-              FileManager.default.fileExists(atPath: path) else { return }
+        var candidates: [URL] = []
+        if let path = Bundle.main.infoDictionary?[WebHubIPC.hostPathKey] as? String {
+            candidates.append(URL(fileURLWithPath: path, isDirectory: true))
+        }
+        if let embedded = WebHubIPC.embeddedLauncherBundleURL(for: Bundle.main.bundleURL) {
+            candidates.append(embedded)
+        }
+        if let installed = NSWorkspace.shared.urlForApplication(
+            withBundleIdentifier: WebHubIPC.launcherBundleIdentifier
+        ) {
+            candidates.append(installed)
+        }
+        guard let host = candidates.first(where: { candidate in
+            guard let bundle = Bundle(url: candidate),
+                  let executable = bundle.executableURL else { return false }
+            return FileManager.default.isExecutableFile(atPath: executable.path)
+        }) else { return }
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = false
         NSWorkspace.shared.openApplication(
-            at: URL(fileURLWithPath: path), configuration: cfg, completionHandler: nil
+            at: host, configuration: cfg, completionHandler: nil
         )
     }
 }

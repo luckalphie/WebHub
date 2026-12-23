@@ -18,7 +18,8 @@ final class TabItem {
     var isUnloadDeferred = false
     let mediaMonitor = TabMediaMonitor()
     weak var popupOpener: TabItem?
-    weak var tooltipOwner: TabToolTipOwner?
+    // NSView.addToolTip 不持有 owner；必须是强引用，否则悬停时 NSToolTipManager 会访问已释放的 owner。
+    var tooltipOwner: TabToolTipOwner?
 
     init(title: String, url: URL) {
         self.title = title

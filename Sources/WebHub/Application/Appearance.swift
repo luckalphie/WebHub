@@ -28,7 +28,7 @@ enum AppCenterIconSize {
     static let minimum: CGFloat = 72
     static let maximum: CGFloat = 160
     static let step: CGFloat = 4
-    static let defaultValue: CGFloat = 100
+    static let defaultValue: CGFloat = 80
 
     private static let preferenceKey = "WebHub.appCenterIconSize"
 

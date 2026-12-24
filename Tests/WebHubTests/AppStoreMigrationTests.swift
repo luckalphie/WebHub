@@ -3,6 +3,18 @@ import XCTest
 @testable import WebHub
 
 final class AppStoreMigrationTests: XCTestCase {
+    func testLauncherWindowSizeDecodesLegacyFrameWithoutKeepingPosition() throws {
+        let legacy = #"{"x":780,"y":361,"width":1000,"height":750}"#
+        let decoded = try JSONDecoder().decode(SavedWindowSize.self, from: Data(legacy.utf8))
+        XCTAssertEqual(decoded.size, NSSize(width: 1000, height: 750))
+    }
+
+    func testSiteSessionDecodesLegacyWindowFrameAsSizeOnly() throws {
+        let legacy = #"{"urls":["https://example.com"],"activeIndex":0,"windowFrame":{"x":-1000,"y":300,"width":1100,"height":800}}"#
+        let session = try JSONDecoder().decode(TabSession.self, from: Data(legacy.utf8))
+        XCTAssertEqual(session.windowSize?.size, NSSize(width: 1100, height: 800))
+    }
+
     func testHasLegacyEntryFindsOnlyMatchingSite() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("WebHubMigrationTests-\(UUID().uuidString)", isDirectory: true)

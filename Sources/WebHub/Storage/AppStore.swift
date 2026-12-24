@@ -63,23 +63,53 @@ struct TabSession: Codable {
     var urls: [String]
     var activeIndex: Int
     var titles: [String]? = nil
-    var windowFrame: SavedWindowFrame? = nil
+    var windowSize: SavedWindowSize? = nil
+
+    init(urls: [String], activeIndex: Int, titles: [String]? = nil, windowSize: SavedWindowSize? = nil) {
+        self.urls = urls
+        self.activeIndex = activeIndex
+        self.titles = titles
+        self.windowSize = windowSize
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case urls, activeIndex, titles, windowSize
+        case legacyWindowFrame = "windowFrame"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        urls = try container.decode([String].self, forKey: .urls)
+        activeIndex = try container.decode(Int.self, forKey: .activeIndex)
+        titles = try container.decodeIfPresent([String].self, forKey: .titles)
+        if let current = try container.decodeIfPresent(SavedWindowSize.self, forKey: .windowSize) {
+            windowSize = current
+        } else {
+            windowSize = try container.decodeIfPresent(SavedWindowSize.self, forKey: .legacyWindowFrame)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(urls, forKey: .urls)
+        try container.encode(activeIndex, forKey: .activeIndex)
+        try container.encodeIfPresent(titles, forKey: .titles)
+        try container.encodeIfPresent(windowSize, forKey: .windowSize)
+    }
 }
 
-struct SavedWindowFrame: Codable {
-    var x: Double
-    var y: Double
+struct SavedWindowSize: Codable {
     var width: Double
     var height: Double
 
-    init(_ frame: NSRect) {
-        x = Double(frame.minX); y = Double(frame.minY)
-        width = Double(frame.width); height = Double(frame.height)
+    init(_ size: NSSize) {
+        width = Double(size.width)
+        height = Double(size.height)
     }
 
-    var rect: NSRect? {
-        guard x.isFinite, y.isFinite, width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
-        return NSRect(x: x, y: y, width: width, height: height)
+    var size: NSSize? {
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
+        return NSSize(width: width, height: height)
     }
 }
 
@@ -463,22 +493,22 @@ final class AppStore {
 
     // MARK: 会话
 
-    func launcherWindowFrame() -> NSRect? {
+    func launcherWindowSize() -> NSSize? {
         guard let data = try? Data(contentsOf: launcherSessionFile),
-              let frame = try? JSONDecoder().decode(SavedWindowFrame.self, from: data) else { return nil }
-        return frame.rect
+              let saved = try? JSONDecoder().decode(SavedWindowSize.self, from: data) else { return nil }
+        return saved.size
     }
 
-    func saveLauncherWindowFrame(_ frame: NSRect) {
+    func saveLauncherWindowSize(_ size: NSSize) {
         do {
-            let data = try JSONEncoder().encode(SavedWindowFrame(frame))
+            let data = try JSONEncoder().encode(SavedWindowSize(size))
             try data.write(to: launcherSessionFile, options: .atomic)
-        } catch { StorageIssueReporter.report("Failed to save launcher window frame", error: error) }
+        } catch { StorageIssueReporter.report("Failed to save launcher window size", error: error) }
     }
 
-    func saveSiteWindowFrame(_ frame: NSRect, for id: String) {
+    func saveSiteWindowSize(_ size: NSSize, for id: String) {
         var current = session(for: id) ?? TabSession(urls: [], activeIndex: 0)
-        current.windowFrame = SavedWindowFrame(frame)
+        current.windowSize = SavedWindowSize(size)
         saveSession(current, for: id)
     }
 

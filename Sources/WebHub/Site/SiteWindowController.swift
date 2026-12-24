@@ -50,7 +50,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     private var running = false
     var changingFullScreen = false
     private var sessionSaveWork: DispatchWorkItem?
-    var windowFrameSaveWork: DispatchWorkItem?
+    var windowSizeSaveWork: DispatchWorkItem?
     /// 后台标签闲置 5 分钟后卸载，切回时重新加载。
     private let backgroundTabTimeout: TimeInterval = 5 * 60
     /// 本站点窗口专属菜单，等窗口成为 key 时才挂到全局
@@ -160,16 +160,15 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     }
 
     private func buildWindow() {
-        let savedFrame = AppStore.shared.session(for: appID)?.windowFrame?.rect
-        // 只恢复位置和大小，不根据旧坐标反推窗口曾经所在的显示器。
+        let savedSize = AppStore.shared.session(for: appID)?.windowSize?.size
         let visible = visibleScreenFrame()
         let defaultWidth = min(Self.defaultWindowSize.width,
                                max(760, visible.width - Self.defaultWindowMargin))
         let defaultHeight = min(Self.defaultWindowSize.height,
                                 max(480, visible.height - Self.defaultWindowMargin))
-        let width = savedFrame.map { min(max(760, $0.width), visible.width) }
+        let width = savedSize.map { min(max(760, $0.width), visible.width) }
             ?? min(defaultWidth, visible.width)
-        let height = savedFrame.map { min(max(480, $0.height), visible.height) }
+        let height = savedSize.map { min(max(480, $0.height), visible.height) }
             ?? min(defaultHeight, visible.height)
         window = SiteWindow(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
@@ -186,9 +185,9 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.minSize = NSSize(width: min(760, width), height: min(480, height))
-        // 仅在创建时约束到目标屏幕；后续交由系统处理拖动和缩放。
-        let x = min(max(savedFrame?.minX ?? visible.midX - width / 2, visible.minX), visible.maxX - width)
-        let y = min(max(savedFrame?.minY ?? visible.midY - height / 2, visible.minY), visible.maxY - height)
+        // 只恢复大小；位置始终在当前活动显示器居中。
+        let x = visible.midX - width / 2
+        let y = visible.midY - height / 2
         window.setFrame(NSRect(x: x, y: y, width: width, height: height), display: false)
         window.delegate = self
 
@@ -689,8 +688,8 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     /// 标签被关光：下次打开应该回到主页，而不是恢复上一次那批页面
     private func clearSession() {
-        let frame = AppStore.shared.session(for: appID)?.windowFrame
-        AppStore.shared.saveSession(TabSession(urls: [], activeIndex: 0, windowFrame: frame), for: appID)
+        let size = AppStore.shared.session(for: appID)?.windowSize
+        AppStore.shared.saveSession(TabSession(urls: [], activeIndex: 0, windowSize: size), for: appID)
     }
 
     private func rebuildTabBar() {
@@ -943,8 +942,8 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         sessionSaveWork = nil
         let urls = tabs.map { $0.webView?.url?.absoluteString ?? $0.url.absoluteString }
         guard !urls.isEmpty else { return }
-        let frame = AppStore.shared.session(for: appID)?.windowFrame
-        AppStore.shared.saveSession(TabSession(urls: urls, activeIndex: activeIndex, titles: tabs.map(\.title), windowFrame: frame), for: appID)
+        let size = AppStore.shared.session(for: appID)?.windowSize
+        AppStore.shared.saveSession(TabSession(urls: urls, activeIndex: activeIndex, titles: tabs.map(\.title), windowSize: size), for: appID)
     }
 
     // MARK: 动作
@@ -1012,23 +1011,23 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     }
 
     @objc private func appWillTerminate() {
-        persistWindowFrame()
+        persistWindowSize()
         saveSessionImmediately()
     }
 
-    func persistWindowFrame() {
-        windowFrameSaveWork?.cancel()
-        windowFrameSaveWork = nil
+    func persistWindowSize() {
+        windowSizeSaveWork?.cancel()
+        windowSizeSaveWork = nil
         guard let window = window, !changingFullScreen, !window.styleMask.contains(.fullScreen) else { return }
         let frame = window.frame
         guard frame.width > 0, frame.height > 0 else { return }
-        AppStore.shared.saveSiteWindowFrame(frame, for: appID)
+        AppStore.shared.saveSiteWindowSize(frame.size, for: appID)
     }
 
-    func scheduleWindowFrameSave() {
-        windowFrameSaveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.persistWindowFrame() }
-        windowFrameSaveWork = work
+    func scheduleWindowSizeSave() {
+        windowSizeSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.persistWindowSize() }
+        windowSizeSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 

@@ -15,7 +15,7 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
         onPreviewIconSize: { [weak self] size in self?.model.iconSize = size }
     )
     private var changingFullScreen = false
-    private var windowFrameSaveWork: DispatchWorkItem?
+    private var windowSizeSaveWork: DispatchWorkItem?
     private var didStartMissingIconRefresh = false
     /// 单宿主下菜单是全局的，站点窗口会挂上自己那份；切回应用中心时要还原
     private var launcherMenu: NSMenu?
@@ -39,8 +39,8 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
         window.minSize = NSSize(width: 620, height: 460)
         window.backgroundColor = .windowBackgroundColor
         window.isMovableByWindowBackground = true
+        restoreWindowSize()
         centerWindowOnVisibleScreen()
-        restoreWindowFrame()
         window.delegate = self
         model.action = { [weak self] in self?.handleLauncherAction($0) }
         model.edit = { [weak self] in self?.showEditor(id: $0) }
@@ -61,7 +61,7 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(refreshRunning),
                                                name: SiteWindowManager.runningSitesDidChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: .webHubDisplayPreferencesChanged, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(saveWindowFrameOnExit),
+        NotificationCenter.default.addObserver(self, selector: #selector(saveWindowSizeOnExit),
                                                name: NSApplication.willTerminateNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(showStorageIssue(_:)),
                                                name: StorageIssueReporter.didReportIssue, object: nil)
@@ -102,33 +102,32 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
         if settingsController.owns(sender) {
             return settingsController.windowShouldClose(sender)
         }
-        saveWindowFrame()
+        saveWindowSize()
         sender.orderOut(nil)
         return false
     }
 
-    private func restoreWindowFrame() {
-        guard let saved = AppStore.shared.launcherWindowFrame() else { return }
-        // 只恢复位置和大小，不根据旧坐标反推窗口曾经所在的显示器。
+    private func restoreWindowSize() {
+        guard let saved = AppStore.shared.launcherWindowSize() else { return }
         let visible = NSScreen.active?.visibleFrame
         guard let visible = visible else { return }
         let width = min(max(saved.width, window.minSize.width), visible.width)
         let height = min(max(saved.height, window.minSize.height), visible.height)
-        let x = min(max(saved.minX, visible.minX), visible.maxX - width)
-        let y = min(max(saved.minY, visible.minY), visible.maxY - height)
-        window.setFrame(NSRect(x: x, y: y, width: width, height: height), display: false)
+        window.setFrame(NSRect(origin: window.frame.origin,
+                               size: NSSize(width: width, height: height)),
+                        display: false)
     }
 
-    private func saveWindowFrame() {
-        windowFrameSaveWork?.cancel()
-        windowFrameSaveWork = nil
+    private func saveWindowSize() {
+        windowSizeSaveWork?.cancel()
+        windowSizeSaveWork = nil
         guard let window = window, !changingFullScreen, !window.styleMask.contains(.fullScreen) else { return }
-        let frame = window.frame
-        guard frame.width > 0, frame.height > 0 else { return }
-        AppStore.shared.saveLauncherWindowFrame(frame)
+        let size = window.frame.size
+        guard size.width > 0, size.height > 0 else { return }
+        AppStore.shared.saveLauncherWindowSize(size)
     }
 
-    @objc private func saveWindowFrameOnExit() { saveWindowFrame() }
+    @objc private func saveWindowSizeOnExit() { saveWindowSize() }
 
     @objc private func showStorageIssue(_ notification: Notification) {
         guard let message = notification.userInfo?["message"] as? String,
@@ -141,19 +140,18 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
         alert.beginSheetModal(for: window)
     }
 
-    private func scheduleWindowFrameSave() {
-        windowFrameSaveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.saveWindowFrame() }
-        windowFrameSaveWork = work
+    private func scheduleWindowSizeSave() {
+        windowSizeSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.saveWindowSize() }
+        windowSizeSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
-    func windowDidMove(_ notification: Notification) { scheduleWindowFrameSave() }
-    func windowDidResize(_ notification: Notification) { scheduleWindowFrameSave() }
+    func windowDidResize(_ notification: Notification) { scheduleWindowSizeSave() }
     func windowWillEnterFullScreen(_ notification: Notification) { changingFullScreen = true }
     func windowDidExitFullScreen(_ notification: Notification) {
         changingFullScreen = false
-        saveWindowFrame()
+        saveWindowSize()
     }
 
     // MARK: 数据刷新

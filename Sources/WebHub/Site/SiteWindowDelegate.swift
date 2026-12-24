@@ -2,8 +2,8 @@ import AppKit
 
 extension SiteWindowController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
-        windowFrameSaveWork?.cancel()
-        persistWindowFrame()
+        windowSizeSaveWork?.cancel()
+        persistWindowSize()
         saveSessionImmediately()
         NotificationCenter.default.removeObserver(self)
         for tab in tabs { unloadTab(tab) }
@@ -22,27 +22,22 @@ extension SiteWindowController: NSWindowDelegate {
     func windowDidResize(_ notification: Notification) {
         updateTabStackWidth()
         guard !changingFullScreen, !window.styleMask.contains(.fullScreen) else { return }
-        scheduleWindowFrameSave()
-    }
-
-    func windowDidMove(_ notification: Notification) {
-        guard !changingFullScreen, !window.styleMask.contains(.fullScreen) else { return }
-        scheduleWindowFrameSave()
+        scheduleWindowSizeSave()
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
-        persistWindowFrame()
+        persistWindowSize()
         changingFullScreen = true
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
         changingFullScreen = false
-        persistWindowFrame()
+        persistWindowSize()
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
         changingFullScreen = false
-        persistWindowFrame()
+        persistWindowSize()
     }
 
 }

@@ -232,7 +232,8 @@ extension SiteWindowController {
                 in: .world(name: "WebHub Autofill"), completionHandler: nil)
 
         case "saveCredential":
-            guard let username = body["username"] as? String,
+            guard let window, !isShowingSavePasswordPrompt,
+                  let username = body["username"] as? String,
                   let password = body["password"] as? String,
                   !username.isEmpty, !password.isEmpty else { return }
             let scope = siteApp.usesIsolatedLogin ? appID : nil
@@ -242,9 +243,13 @@ extension SiteWindowController {
             alert.informativeText = host
             alert.addButton(withTitle: WebHubLanguage.text("Save"))
             alert.addButton(withTitle: WebHubLanguage.text("Cancel"))
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-            if !store.save(host: host, username: username, password: password, appID: scope) {
-                NSLog("WebHub: Failed to save credential for %@", host)
+            isShowingSavePasswordPrompt = true
+            alert.beginSheetModal(for: window) { [weak self] response in
+                defer { self?.isShowingSavePasswordPrompt = false }
+                guard response == .alertFirstButtonReturn else { return }
+                if !store.save(host: host, username: username, password: password, appID: scope) {
+                    NSLog("WebHub: Failed to save credential for %@", host)
+                }
             }
 
         default:

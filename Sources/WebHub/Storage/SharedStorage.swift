@@ -335,32 +335,30 @@ enum AutofillScript {
           document.addEventListener('DOMContentLoaded', tryFill);
           window.addEventListener('load', () => setTimeout(tryFill, 300));
 
-          // 监听登录表单提交，捕获账号密码
-          document.addEventListener('submit', function (e) {
-            const cred = window.__webhubCaptureCredential();
-            if (cred) {
-              try {
-                window.webkit.messageHandlers.autofill.postMessage({
-                  type: 'saveCredential', host: cred.host,
-                  username: cred.username, password: cred.password
-                });
-              } catch (err) {}
-            }
+          function requestPasswordSave(credential) {
+            try {
+              window.webkit.messageHandlers.autofill.postMessage({
+                type: 'saveCredential', ...credential
+              });
+            } catch (err) {}
+          }
+
+          let clickSaveTimer;
+          document.addEventListener('submit', function () {
+            const credential = window.__webhubCaptureCredential();
+            if (!credential) return;
+            clearTimeout(clickSaveTimer);
+            requestPasswordSave(credential);
           }, true);
 
-          // 部分站点不用 submit 而是按钮点击
+          // 点击后先让表单触发 submit，只有未触发时才使用点击兜底。
           document.addEventListener('click', function (e) {
             const btn = e.target.closest && e.target.closest('button, [type=submit], .login-btn, .submit');
             if (!btn) return;
-            const cred = window.__webhubCaptureCredential();
-            if (cred) {
-              try {
-                window.webkit.messageHandlers.autofill.postMessage({
-                  type: 'saveCredential', host: cred.host,
-                  username: cred.username, password: cred.password
-                });
-              } catch (err) {}
-            }
+            const credential = window.__webhubCaptureCredential();
+            if (!credential) return;
+            clearTimeout(clickSaveTimer);
+            clickSaveTimer = setTimeout(() => requestPasswordSave(credential), 0);
           }, true);
         })();
         """

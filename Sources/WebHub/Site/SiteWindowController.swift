@@ -18,6 +18,7 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     }()
 
     var window: NSWindow!
+    var isShowingSavePasswordPrompt = false
     private var topBar: NSView!
     private var tabBar: NSView!
     private var tabStack: NSStackView!

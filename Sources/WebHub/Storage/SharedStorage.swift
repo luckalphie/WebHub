@@ -228,6 +228,27 @@ enum AutofillScript {
 
           const HOST = \(jsLiteral(host));
           let asked = false;
+          const capturedPasswords = new WeakMap();
+
+          function rememberPassword(field, value) {
+            if (!(field instanceof HTMLInputElement) || field.type.toLowerCase() !== 'password') return;
+            if (value) capturedPasswords.set(field, value);
+            else capturedPasswords.delete(field);
+          }
+
+          // 只记录用户输入或粘贴；网页脚本提交前改写密码框时保留原始值。
+          document.addEventListener('beforeinput', function (event) {
+            const field = event.target;
+            if (event.isTrusted) rememberPassword(field, field && field.value);
+          }, true);
+          document.addEventListener('input', function (event) {
+            const field = event.target;
+            if (event.isTrusted) rememberPassword(field, field && field.value);
+          }, true);
+          document.addEventListener('change', function (event) {
+            const field = event.target;
+            if (event.isTrusted) rememberPassword(field, field && field.value);
+          }, true);
 
           function visible(el) {
             if (!el) return false;
@@ -283,6 +304,7 @@ enum AutofillScript {
               : HTMLInputElement.prototype;
             const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
             setter.call(el, value);
+            rememberPassword(el, value);
             el.dispatchEvent(new Event('input', { bubbles: true }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
             el.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
@@ -321,7 +343,8 @@ enum AutofillScript {
             const fields = findFields();
             if (!fields || !fields.pwd) return null;
             const u = fields.user ? fields.user.value : '';
-            const p = fields.pwd.value;
+            const p = capturedPasswords.has(fields.pwd)
+              ? capturedPasswords.get(fields.pwd) : fields.pwd.value;
             if (!u || !p) return null;
             return { username: u, password: p, host: location.hostname };
           };

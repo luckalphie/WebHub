@@ -122,6 +122,8 @@
   "System Default": "跟随系统",
   "Appearance": "外观",
   "App Center Icon Size": "应用中心图标大小",
+  "Remember Window Positions": "记住窗口位置",
+  "Restore site windows to their previous positions on the active monitor. When off, windows remember only their size and open centered.": "在活动显示器上恢复站点窗口上次的位置。关闭后只记住大小，并居中打开。",
   "Light Mode": "浅色模式",
   "Dark Mode": "深色模式",
   "Bookmarks Saved, Backup Failed": "收藏已保存，但备份失败",

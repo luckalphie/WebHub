@@ -64,16 +64,19 @@ struct TabSession: Codable {
     var activeIndex: Int
     var titles: [String]? = nil
     var windowSize: SavedWindowSize? = nil
+    var windowPosition: SavedWindowPosition? = nil
 
-    init(urls: [String], activeIndex: Int, titles: [String]? = nil, windowSize: SavedWindowSize? = nil) {
+    init(urls: [String], activeIndex: Int, titles: [String]? = nil,
+         windowSize: SavedWindowSize? = nil, windowPosition: SavedWindowPosition? = nil) {
         self.urls = urls
         self.activeIndex = activeIndex
         self.titles = titles
         self.windowSize = windowSize
+        self.windowPosition = windowPosition
     }
 
     private enum CodingKeys: String, CodingKey {
-        case urls, activeIndex, titles, windowSize
+        case urls, activeIndex, titles, windowSize, windowPosition
         case legacyWindowFrame = "windowFrame"
     }
 
@@ -87,6 +90,7 @@ struct TabSession: Codable {
         } else {
             windowSize = try container.decodeIfPresent(SavedWindowSize.self, forKey: .legacyWindowFrame)
         }
+        windowPosition = try container.decodeIfPresent(SavedWindowPosition.self, forKey: .windowPosition)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -95,6 +99,7 @@ struct TabSession: Codable {
         try container.encode(activeIndex, forKey: .activeIndex)
         try container.encodeIfPresent(titles, forKey: .titles)
         try container.encodeIfPresent(windowSize, forKey: .windowSize)
+        try container.encodeIfPresent(windowPosition, forKey: .windowPosition)
     }
 }
 
@@ -110,6 +115,21 @@ struct SavedWindowSize: Codable {
     var size: NSSize? {
         guard width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
         return NSSize(width: width, height: height)
+    }
+}
+
+struct SavedWindowPosition: Codable {
+    var x: Double
+    var y: Double
+
+    init(_ point: NSPoint) {
+        x = Double(point.x)
+        y = Double(point.y)
+    }
+
+    var point: NSPoint? {
+        guard x.isFinite, y.isFinite else { return nil }
+        return NSPoint(x: x, y: y)
     }
 }
 
@@ -506,10 +526,19 @@ final class AppStore {
         } catch { StorageIssueReporter.report("Failed to save launcher window size", error: error) }
     }
 
-    func saveSiteWindowSize(_ size: NSSize, for id: String) {
+    func saveSiteWindowGeometry(size: NSSize, position: NSPoint?, for id: String) {
         var current = session(for: id) ?? TabSession(urls: [], activeIndex: 0)
         current.windowSize = SavedWindowSize(size)
+        current.windowPosition = position.map(SavedWindowPosition.init)
         saveSession(current, for: id)
+    }
+
+    func clearSiteWindowPositions() {
+        for app in apps {
+            guard var current = session(for: app.id), current.windowPosition != nil else { continue }
+            current.windowPosition = nil
+            saveSession(current, for: app.id)
+        }
     }
 
     private func sessionFile(for id: String, backup: Bool) -> URL {

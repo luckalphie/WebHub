@@ -91,6 +91,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
             model.busy = false
             return
         }
+        let rememberWindowPositions = body["rememberWindowPositions"] as? Bool ?? false
 
         let profile: NetworkProxyProfile?
         if kind == "system" {
@@ -133,6 +134,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
                 if body["appearanceChanged"] as? Bool == true { WebHubAppearance.select(appearance) }
                 if languageChanged { UserDefaults.standard.set(language, forKey: "WebHub.language") }
                 AppCenterIconSize.save(iconSize)
+                WindowPositionPreference.save(rememberWindowPositions)
+                if !rememberWindowPositions { AppStore.shared.clearSiteWindowPositions() }
                 self.onPreviewIconSize(iconSize)
                 self.onRefresh()
                 self.model.busy = false
@@ -295,6 +298,7 @@ private struct SettingsView: View {
     @State private var languageBaseline = WebHubLanguage.languagePreference
     @State private var iconSize = AppCenterIconSize.preference
     @State private var standalone = RunnerPackager.createsStandaloneApps
+    @State private var rememberWindowPositions = WindowPositionPreference.isEnabled
     @State private var kind = NetworkProxyStore.shared.profile?.kind.rawValue ?? "system"
     @State private var host = NetworkProxyStore.shared.profile?.host ?? ""
     @State private var port = NetworkProxyStore.shared.profile.map { String($0.port) } ?? ""
@@ -332,6 +336,16 @@ private struct SettingsView: View {
                     Text(WebHubLanguage.text("Create launchable apps in ~/Applications/WebHub Apps. When off, sites still have Dock icons while open."))
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(WebHubLanguage.text("Remember Window Positions"))
+                        Spacer()
+                        Toggle(WebHubLanguage.text("Remember Window Positions"), isOn: $rememberWindowPositions)
+                            .labelsHidden().toggleStyle(.switch)
+                    }
+                    Text(WebHubLanguage.text("Restore site windows to their previous positions on the active monitor. When off, windows remember only their size and open centered."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 settingsField("Network Proxy") {
                     SettingsPopup(title: "Network Proxy", selection: $kind, options: [("Use System Proxy", "system"), ("HTTP", "httpConnect"), ("SOCKS5", "socks5")]) { _ in
                         RunLoop.main.perform(inModes: [.default, .modalPanel]) {
@@ -361,7 +375,7 @@ private struct SettingsView: View {
                 Button(WebHubLanguage.text("Cancel")) { model.cancelSettings() }.disabled(model.busy)
                 Button(WebHubLanguage.text("Confirm")) {
                     model.busy = true
-                    model.saveSettings(["enabled": standalone, "appearance": appearance, "appearanceChanged": appearance != appearanceBaseline, "language": language, "languageChanged": language != languageBaseline, "iconSize": Double(iconSize), "kind": kind, "host": host.trimmingCharacters(in: .whitespacesAndNewlines), "port": port, "username": username.trimmingCharacters(in: .whitespacesAndNewlines), "password": password, "bypass": bypass.trimmingCharacters(in: .whitespacesAndNewlines)])
+                    model.saveSettings(["enabled": standalone, "appearance": appearance, "appearanceChanged": appearance != appearanceBaseline, "language": language, "languageChanged": language != languageBaseline, "iconSize": Double(iconSize), "rememberWindowPositions": rememberWindowPositions, "kind": kind, "host": host.trimmingCharacters(in: .whitespacesAndNewlines), "port": port, "username": username.trimmingCharacters(in: .whitespacesAndNewlines), "password": password, "bypass": bypass.trimmingCharacters(in: .whitespacesAndNewlines)])
                 }.keyboardShortcut(.defaultAction).disabled(model.busy)
             }
         }

@@ -4,6 +4,7 @@ import SwiftUI
 // MARK: - 启动器
 
 final class LauncherWindowController: NSObject, NSWindowDelegate {
+    private static let defaultWindowFrameSize = NSSize(width: 1000, height: 750)
     private var window: NSWindow!
     private let model = LauncherModel()
     private var iconKeys: [String: String] = [:]
@@ -21,11 +22,13 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
     func show() {
         // 保留系统标准标题栏：既能显示标题，也提供可靠的窗口拖动区域。
         // 标题栏同时承担窗口拖动和标题展示，内容区全部交给原生 SwiftUI 视图。
+        let defaultFrame = NSRect(origin: .zero, size: Self.defaultWindowFrameSize)
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
+            contentRect: defaultFrame,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false
         )
+        window.setFrame(defaultFrame, display: false)
         window.tabbingMode = .disallowed
         window.title = "WebHub"
         // ARC 下必须为 false：否则 close 后系统会 release 掉，controller 里的引用变野指针

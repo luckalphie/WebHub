@@ -16,6 +16,7 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
     )
     private var changingFullScreen = false
     private var windowFrameSaveWork: DispatchWorkItem?
+    private var didStartMissingIconRefresh = false
     /// 单宿主下菜单是全局的，站点窗口会挂上自己那份；切回应用中心时要还原
     private var launcherMenu: NSMenu?
 
@@ -49,6 +50,7 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
         refresh()
         refreshRunning()
+        refreshMissingIconsIfNeeded()
 
         buildMenu()
         if !RunnerPackager.hasStandalonePreference {
@@ -312,6 +314,16 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
     }
 
     // MARK: 图标
+
+    /// 应用中心启动时补抓缺失的网站图标，每个启动周期只执行一次。
+    private func refreshMissingIconsIfNeeded() {
+        guard !didStartMissingIconRefresh else { return }
+        didStartMissingIconRefresh = true
+        for app in AppStore.shared.apps
+            where app.effectiveIconMode == .website && AppStore.shared.iconURL(for: app) == nil {
+            fetchIcon(for: app, announce: false)
+        }
+    }
 
     private func fetchIcon(for app: WebApp, announce: Bool) {
         let proxy = NetworkProxyStore.shared.profile

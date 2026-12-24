@@ -39,7 +39,7 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
         window.minSize = NSSize(width: 620, height: 460)
         window.backgroundColor = .windowBackgroundColor
         window.isMovableByWindowBackground = true
-        window.center()
+        centerWindowOnVisibleScreen()
         restoreWindowFrame()
         window.delegate = self
         model.action = { [weak self] in self?.handleLauncherAction($0) }
@@ -65,6 +65,17 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
                                                name: NSApplication.willTerminateNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(showStorageIssue(_:)),
                                                name: StorageIssueReporter.didReportIssue, object: nil)
+    }
+
+    private func centerWindowOnVisibleScreen() {
+        let screen = NSScreen.active
+        guard let visible = screen?.visibleFrame else {
+            window.center()
+            return
+        }
+        let size = window.frame.size
+        window.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2,
+                                      y: visible.midY - size.height / 2))
     }
 
     /// 点 Dock 图标 / reopen 时把应用中心窗口叫回来。
@@ -98,13 +109,8 @@ final class LauncherWindowController: NSObject, NSWindowDelegate {
 
     private func restoreWindowFrame() {
         guard let saved = AppStore.shared.launcherWindowFrame() else { return }
-        let screens = NSScreen.screens
-        let screen = screens.max { left, right in
-            let a = saved.intersection(left.visibleFrame)
-            let b = saved.intersection(right.visibleFrame)
-            return max(0, a.width) * max(0, a.height) < max(0, b.width) * max(0, b.height)
-        }
-        let visible = (screen.flatMap { saved.intersects($0.visibleFrame) ? $0 : nil } ?? NSScreen.main ?? screens.first)?.visibleFrame
+        // 只恢复位置和大小，不根据旧坐标反推窗口曾经所在的显示器。
+        let visible = NSScreen.active?.visibleFrame
         guard let visible = visible else { return }
         let width = min(max(saved.width, window.minSize.width), visible.width)
         let height = min(max(saved.height, window.minSize.height), visible.height)

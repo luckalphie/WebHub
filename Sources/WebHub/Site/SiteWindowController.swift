@@ -155,21 +155,14 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     /// 当前屏幕的可见区域（扣掉菜单栏与 Dock）
     private func visibleScreenFrame() -> NSRect {
-        (window?.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+        NSScreen.active?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
     private func buildWindow() {
         let savedFrame = AppStore.shared.session(for: appID)?.windowFrame?.rect
-        // 优先使用原窗口所在屏幕；显示器移除后回退到当前主屏幕。
-        let screen = savedFrame.flatMap { frame in
-            NSScreen.screens.filter { frame.intersects($0.visibleFrame) }.max { left, right in
-                let a = frame.intersection(left.visibleFrame)
-                let b = frame.intersection(right.visibleFrame)
-                return a.width * a.height < b.width * b.height
-            }
-        }
-        let visible = screen?.visibleFrame ?? visibleScreenFrame()
+        // 只恢复位置和大小，不根据旧坐标反推窗口曾经所在的显示器。
+        let visible = visibleScreenFrame()
         let defaultWidth = min(Self.defaultWindowSize.width,
                                max(760, visible.width - Self.defaultWindowMargin))
         let defaultHeight = min(Self.defaultWindowSize.height,

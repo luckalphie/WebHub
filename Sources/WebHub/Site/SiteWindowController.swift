@@ -6,6 +6,8 @@ import ObjectiveC
 
 final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, NSSearchFieldDelegate, NSTextFieldDelegate {
     private static let maxTabWidth: CGFloat = 150
+    private static let defaultWindowSize = NSSize(width: 1360, height: 860)
+    private static let defaultWindowMargin: CGFloat = 48
 
     let appID: String
     var appName: String
@@ -168,8 +170,14 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             }
         }
         let visible = screen?.visibleFrame ?? visibleScreenFrame()
-        let width = min(max(760, savedFrame?.width ?? 1200), max(1, savedFrame == nil ? visible.width - 80 : visible.width))
-        let height = min(max(480, savedFrame?.height ?? 800), max(1, savedFrame == nil ? visible.height - 80 : visible.height))
+        let defaultWidth = min(Self.defaultWindowSize.width,
+                               max(760, visible.width - Self.defaultWindowMargin))
+        let defaultHeight = min(Self.defaultWindowSize.height,
+                                max(480, visible.height - Self.defaultWindowMargin))
+        let width = savedFrame.map { min(max(760, $0.width), visible.width) }
+            ?? min(defaultWidth, visible.width)
+        let height = savedFrame.map { min(max(480, $0.height), visible.height) }
+            ?? min(defaultHeight, visible.height)
         window = SiteWindow(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],

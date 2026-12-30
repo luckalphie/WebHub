@@ -730,6 +730,11 @@ final class SiteWindowController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             }
             let holder = DraggableTabView(tabID: tab.id, backgroundColor: i == activeIndex
                 ? SiteChromeColors.selectedTab : .clear)
+            holder.onActivate = { [weak self] id in
+                guard let self, let index = self.tabs.firstIndex(where: { $0.id == id }),
+                      index != self.activeIndex else { return }
+                self.selectTab(index)
+            }
             holder.onDrop = { [weak self] id, index in self?.reorderTab(id, to: index) }
             holder.layer?.cornerRadius = 7
             holder.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
